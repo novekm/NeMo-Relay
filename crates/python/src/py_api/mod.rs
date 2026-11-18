@@ -1977,6 +1977,49 @@ fn tool_conditional_execution<'py>(
     )
 }
 
+/// Opaque capture of native callbacks, not a serializable authority token.
+#[pyclass(frozen, name = "RequiredToolChecks")]
+struct PyRequiredToolChecks {
+    inner: core_tool_api::RequiredToolChecks,
+}
+
+#[pymethods]
+impl PyRequiredToolChecks {
+    fn require_current(&self) -> PyResult<()> {
+        self.inner.require_current().map_err(flow_error_to_py_err)
+    }
+}
+
+#[pyfunction]
+fn bind_required_tool_checks(required: &Bound<'_, PyAny>) -> PyResult<PyRequiredToolChecks> {
+    let identities: Vec<core_registry_api::RuntimeRegistrationIdentity> =
+        serde_json::from_value(py_to_json(required)?)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    Ok(PyRequiredToolChecks {
+        inner: core_tool_api::bind_required_tool_checks(&identities)
+            .map_err(flow_error_to_py_err)?,
+    })
+}
+
+/// Strict conditional check that also requires the captured callbacks to run.
+#[pyfunction]
+fn tool_conditional_execution_required<'py>(
+    py: Python<'py>,
+    name: String,
+    args: &Bound<'py, PyAny>,
+    required: PyRef<'py, PyRequiredToolChecks>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let args_json = py_to_json(args)?;
+    let required = required.inner.clone();
+    run_standalone_middleware(
+        py,
+        async move {
+            core_tool_api::tool_conditional_execution_required(&name, &args_json, &required).await
+        },
+        |py, ()| Ok(py.None()),
+    )
+}
+
 /// Run the registered LLM request intercept chain on the given request.
 ///
 /// Returns the transformed request after all intercepts have been applied.
@@ -2762,6 +2805,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Standalone middleware chains
     m.add_function(wrap_pyfunction!(tool_request_intercepts, m)?)?;
     m.add_function(wrap_pyfunction!(tool_conditional_execution, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_conditional_execution_required, m)?)?;
+    m.add_class::<PyRequiredToolChecks>()?;
+    m.add_function(wrap_pyfunction!(bind_required_tool_checks, m)?)?;
     m.add_function(wrap_pyfunction!(llm_request_intercepts, m)?)?;
     m.add_function(wrap_pyfunction!(llm_conditional_execution, m)?)?;
 

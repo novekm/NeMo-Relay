@@ -39,6 +39,7 @@ from nemo_relay import (
     tools,
     use_scope_stack,
 )
+from nemo_relay.runtime_registrations import RuntimeRegistrationKind, list_runtime_registrations
 
 
 def raise_runtime_error(message: str) -> Never:
@@ -492,6 +493,47 @@ class TestToolGuardrails:
         assert not guardrails.deregister_tool_sanitize_request("nonexistent")
         assert not guardrails.deregister_tool_sanitize_response("nonexistent")
         assert not guardrails.deregister_tool_conditional_execution("nonexistent")
+
+
+class TestRequiredConditionalExecution:
+    PLUGIN_CHECK = "nemo-relay-plugin.v1.required-check-test:1:check"
+
+    def test_required_check_refuses_once_the_captured_check_is_gone(self) -> None:
+        seen: list[Json] = []
+
+        def check(name: str, args: Json) -> None:
+            seen.append(args)
+
+        guardrails.register_tool_conditional_execution(self.PLUGIN_CHECK, 1, check)
+        identity = next(
+            item
+            for item in list_runtime_registrations([RuntimeRegistrationKind.TOOL_CONDITIONAL_EXECUTION_GUARDRAIL])
+            if item.effective_name == self.PLUGIN_CHECK
+        )
+        required = tools.bind_required_conditional_execution((identity,))
+        try:
+            required.require_current()
+            tools.required_conditional_execution("lookup", {"q": 1}, required)
+            assert seen == [{"q": 1}]
+        finally:
+            guardrails.deregister_tool_conditional_execution(self.PLUGIN_CHECK)
+
+        with pytest.raises(RuntimeError, match="required tool check"):
+            tools.required_conditional_execution("lookup", {"q": 2}, required)
+        assert seen == [{"q": 1}]
+
+    def test_global_registration_cannot_be_bound_as_required(self) -> None:
+        guardrails.register_tool_conditional_execution("py_required_global", 1, lambda name, args: None)
+        try:
+            identity = next(
+                item
+                for item in list_runtime_registrations([RuntimeRegistrationKind.TOOL_CONDITIONAL_EXECUTION_GUARDRAIL])
+                if item.effective_name == "py_required_global"
+            )
+            with pytest.raises(RuntimeError, match="plugin-owned"):
+                tools.bind_required_conditional_execution((identity,))
+        finally:
+            guardrails.deregister_tool_conditional_execution("py_required_global")
 
 
 class TestToolGuardrailsAsync:

@@ -259,3 +259,63 @@ fn execution_options_select_stages_and_preserve_results_and_lifecycle() {
     });
     reset_global();
 }
+
+#[test]
+fn required_tool_checks_refuse_when_a_captured_check_is_gone() {
+    use super::{bind_required_tool_checks, tool_conditional_execution_required};
+    use crate::api::registry::{
+        RuntimeRegistrationKind, deregister_tool_conditional_execution_guardrail,
+        register_tool_conditional_execution_guardrail, registration_identity,
+    };
+
+    const PLUGIN_CHECK: &str = "nemo-relay-plugin.v1.required-check-test:1:check";
+    let _guard = lock_global_runtime();
+    reset_global();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    register_tool_conditional_execution_guardrail(
+        PLUGIN_CHECK,
+        0,
+        Arc::new(move |_, args| {
+            let captured = captured.clone();
+            Box::pin(async move {
+                captured.lock().unwrap().push(args);
+                Ok(None)
+            })
+        }),
+    )
+    .unwrap();
+    let identity = registration_identity(
+        RuntimeRegistrationKind::ToolConditionalExecutionGuardrail,
+        PLUGIN_CHECK,
+    );
+    let required = bind_required_tool_checks(std::slice::from_ref(&identity)).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        tool_conditional_execution_required("lookup", &json!({"q": 1}), &required)
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![json!({"q": 1})]);
+
+        deregister_tool_conditional_execution_guardrail(PLUGIN_CHECK).unwrap();
+        let error = tool_conditional_execution_required("lookup", &json!({"q": 2}), &required)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("required tool check"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    });
+
+    // A registration that no plugin owns cannot be bound as required.
+    register_tool_conditional_execution_guardrail(
+        "global-check",
+        0,
+        Arc::new(|_, _| Box::pin(async { Ok(None) })),
+    )
+    .unwrap();
+    let global = registration_identity(
+        RuntimeRegistrationKind::ToolConditionalExecutionGuardrail,
+        "global-check",
+    );
+    assert!(bind_required_tool_checks(&[global]).is_err());
+    reset_global();
+}

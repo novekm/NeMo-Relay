@@ -135,7 +135,7 @@ pub fn runtime_registration_is_enabled(
     true
 }
 
-fn registration_identity(
+pub(crate) fn registration_identity(
     kind: RuntimeRegistrationKind,
     effective_name: &str,
 ) -> RuntimeRegistrationIdentity {

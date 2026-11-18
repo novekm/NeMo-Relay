@@ -7,7 +7,10 @@ use std::sync::Arc;
 pub use crate::api::execution::ExecutionOptions;
 
 use crate::api::event::{BaseEvent, Event, MarkEvent, PendingMarkSpec};
-use crate::api::registry::RuntimeRegistrationKind;
+use crate::api::registry::{
+    RuntimeRegistrationIdentity, RuntimeRegistrationKind, RuntimeRegistrationOwnerKind,
+    registration_identity,
+};
 use crate::api::runtime::NemoRelayContextState;
 use crate::api::runtime::current_scope_stack;
 use crate::api::runtime::global_context;
@@ -19,7 +22,8 @@ use crate::api::runtime::subscriber_dispatcher::{
     register_pending_publication,
 };
 use crate::api::runtime::{
-    EventSubscriberFn, ScopeStackHandle, ToolExecutionContext, ToolExecutionNextFn,
+    EventSubscriberFn, ScopeStackHandle, ToolConditionalFn, ToolExecutionContext,
+    ToolExecutionNextFn,
 };
 use crate::api::scope::event;
 use crate::api::scope::{EmitMarkEventParams, ScopeHandle, metadata_with_log_severity};
@@ -1138,6 +1142,143 @@ pub async fn tool_conditional_execution_with_event_context(
     parent_uuid: Option<Uuid>,
     metadata: Option<Json>,
 ) -> Result<()> {
+    tool_conditional_execution_with_requirements(name, args, parent_uuid, metadata, &[]).await
+}
+
+/// Opaque native capture of exact required plugin callback objects, not authority.
+#[derive(Clone)]
+pub struct RequiredToolChecks {
+    entries: Vec<(RuntimeRegistrationIdentity, ToolConditionalFn)>,
+}
+
+impl RequiredToolChecks {
+    /// Return the identities captured by this native binding.
+    pub fn identities(&self) -> Vec<RuntimeRegistrationIdentity> {
+        self.entries
+            .iter()
+            .map(|(identity, _)| identity.clone())
+            .collect()
+    }
+
+    /// Refuse missing, changed, shadowed or suppressed callbacks in a fresh snapshot.
+    pub fn require_current(&self) -> Result<()> {
+        ensure_runtime_owner()?;
+        let scope_stack = current_scope_stack();
+        let scope_locals = scope_stack
+            .read()
+            .expect("scope stack lock poisoned")
+            .snapshot_scope_local_registries(|registries| {
+                &registries.tool_conditional_execution_guardrails
+            });
+        let scope_local_refs = scope_locals.iter().collect::<Vec<_>>();
+        let context = global_context();
+        let state = context
+            .read()
+            .map_err(|error| FlowError::Internal(error.to_string()))?
+            .registry_snapshot(&[RuntimeRegistrationKind::ToolConditionalExecutionGuardrail]);
+        let entries = state.tool_conditional_execution_entries(&scope_local_refs);
+        require_tool_check_entries(&state, &entries, &self.entries)
+    }
+}
+
+/// Capture exact current plugin callback objects for a trusted host constructor.
+///
+/// This does not prove who approved the plugin, its config or service. The host
+/// must independently bind that provenance and the actual active plugin lifetime.
+pub fn bind_required_tool_checks(
+    required: &[RuntimeRegistrationIdentity],
+) -> Result<RequiredToolChecks> {
+    ensure_runtime_owner()?;
+    if required.is_empty()
+        || required.iter().enumerate().any(|(index, item)| {
+            item.kind != RuntimeRegistrationKind::ToolConditionalExecutionGuardrail
+                || item.owner.kind != RuntimeRegistrationOwnerKind::Plugin
+                || required[..index].contains(item)
+        })
+    {
+        return Err(FlowError::Internal(
+            "required tool check needs distinct plugin-owned registrations".into(),
+        ));
+    }
+    let context = global_context();
+    let state = context
+        .read()
+        .map_err(|error| FlowError::Internal(error.to_string()))?;
+    let mut entries = Vec::new();
+    for identity in required {
+        let matching = state
+            .tool_conditional_execution_guardrails
+            .values()
+            .filter(|entry| {
+                registration_identity(
+                    RuntimeRegistrationKind::ToolConditionalExecutionGuardrail,
+                    &entry.name,
+                ) == *identity
+            })
+            .collect::<Vec<_>>();
+        if matching.len() != 1 {
+            return Err(FlowError::Internal(
+                "required tool check registration missing or ambiguous".into(),
+            ));
+        }
+        entries.push((identity.clone(), matching[0].payload.clone()));
+    }
+    Ok(RequiredToolChecks { entries })
+}
+
+fn require_tool_check_entries(
+    state: &NemoRelayContextState,
+    entries: &[crate::api::registry::Guardrail<ToolConditionalFn>],
+    required: &[(RuntimeRegistrationIdentity, ToolConditionalFn)],
+) -> Result<()> {
+    for (identity, callback) in required {
+        let registered = state
+            .tool_conditional_execution_guardrails
+            .values()
+            .filter(|entry| {
+                registration_identity(
+                    RuntimeRegistrationKind::ToolConditionalExecutionGuardrail,
+                    &entry.name,
+                ) == *identity
+                    && std::sync::Arc::ptr_eq(&entry.payload, callback)
+            })
+            .count();
+        let selected = entries
+            .iter()
+            .filter(|entry| {
+                entry.name == identity.effective_name
+                    && std::sync::Arc::ptr_eq(&entry.payload, callback)
+            })
+            .count();
+        if registered != 1 || selected != 1 {
+            return Err(FlowError::Internal(format!(
+                "required tool check registration missing, changed, suppressed or ambiguous: {}",
+                identity.effective_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Require captured callbacks to evaluate this call's exact name/JSON snapshot.
+///
+/// Missing, suppressed or replaced callbacks refuse. Successful completion is
+/// not a reusable grant and executes no tool body or request intercept.
+pub async fn tool_conditional_execution_required(
+    name: &str,
+    args: &Json,
+    required: &RequiredToolChecks,
+) -> Result<()> {
+    tool_conditional_execution_with_requirements(name, args, None, None, &required.entries).await
+}
+
+async fn tool_conditional_execution_with_requirements(
+    name: &str,
+    args: &Json,
+    parent_uuid: Option<Uuid>,
+    metadata: Option<Json>,
+    required: &[(RuntimeRegistrationIdentity, ToolConditionalFn)],
+) -> Result<()> {
     ensure_runtime_owner()?;
     let (entries, subscribers, resolved_parent_uuid) = {
         let scope_stack = current_scope_stack();
@@ -1160,6 +1301,7 @@ pub async fn tool_conditional_execution_with_event_context(
                 RuntimeRegistrationKind::Subscriber,
             ]);
         let entries = state.tool_conditional_execution_entries(&scope_local_refs);
+        require_tool_check_entries(&state, &entries, required)?;
         let subscribers = state.collect_event_subscribers(&scope_subscribers);
         (
             entries,
