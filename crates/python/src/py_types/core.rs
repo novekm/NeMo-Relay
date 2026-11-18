@@ -1358,6 +1358,7 @@ pub struct PyToolExecutionContext {
     tool_name: String,
     args: Arc<Py<PyAny>>,
     tool_call_id: Option<String>,
+    session_id: Option<String>,
 }
 
 #[pymethods]
@@ -1381,10 +1382,17 @@ impl PyToolExecutionContext {
         self.tool_call_id.as_deref()
     }
 
+    /// Identifier of the agent session the call belongs to, or `None` when the
+    /// call does not run inside an Agent scope.
+    #[getter]
+    fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "ToolExecutionContext(tool_name={:?}, tool_call_id={:?})",
-            self.tool_name, self.tool_call_id
+            "ToolExecutionContext(tool_name={:?}, tool_call_id={:?}, session_id={:?})",
+            self.tool_name, self.tool_call_id, self.session_id
         )
     }
 }
@@ -1395,6 +1403,7 @@ impl PyToolExecutionContext {
             tool_name: inner.tool_name().to_string(),
             args: Arc::new(json_to_py(py, inner.args())?),
             tool_call_id: inner.tool_call_id().map(str::to_string),
+            session_id: inner.session_id().map(str::to_string),
         })
     }
 }
