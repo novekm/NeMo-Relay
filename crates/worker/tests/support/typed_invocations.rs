@@ -26,6 +26,7 @@ pub(crate) struct ToolInvocation {
     pub tool_name: String,
     pub value: Option<pb::JsonValue>,
     pub tool_call_id: Option<String>,
+    pub session_id: Option<String>,
 }
 #[derive(Clone)]
 pub(crate) struct LlmInvocation {
@@ -71,6 +72,7 @@ impl InvocationFixture {
                         args: v.value,
                         tool_call_id: v.tool_call_id,
                         continuation_id: self.continuation_id,
+                        session_id: v.session_id,
                     })
                 } else {
                     let value = pb::ToolValueInvocation {

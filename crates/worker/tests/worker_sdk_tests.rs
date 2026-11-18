@@ -964,6 +964,7 @@ async fn worker_service_invokes_every_registration_surface() {
         panic!("tool execution request must contain a tool invocation");
     };
     invocation.tool_call_id = Some("call-worker-1".into());
+    invocation.session_id = Some("session-worker-1".into());
     let tool_outcome = invoke_tool_execution(&mut client, tool_execution_request).await;
     assert_eq!(tool_outcome.pending_marks.len(), 1);
     assert_eq!(
@@ -976,6 +977,7 @@ async fn worker_service_invokes_every_registration_surface() {
     assert_eq!(tool_outcome.annotation, Some(json!({"source": "host"})));
     let tool_exec = tool_outcome.result;
     assert_json_field(tool_exec.clone(), "tool_call_id", "call-worker-1");
+    assert_json_field(tool_exec.clone(), "session_id", "session-worker-1");
     assert_json_field(tool_exec.clone(), "next", "tool");
     assert_json_field(tool_exec, "phase", "tool_exec");
     let logs = host.logs();
@@ -2754,6 +2756,7 @@ impl WorkerPlugin for SurfacePlugin {
                     )));
                 }
                 let tool_call_id = context.tool_call_id().map(str::to_owned);
+                let session_id = context.session_id().map(str::to_owned);
                 let value = context.into_args();
                 assert_runtime_registration_surfaces(&runtime).await?;
                 let duplicate_error = runtime
@@ -2879,6 +2882,11 @@ impl WorkerPlugin for SurfacePlugin {
                     .as_object_mut()
                     .expect("tool execution result must be a JSON object")
                     .insert("tool_call_id".into(), json!(tool_call_id));
+                next_value
+                    .result
+                    .as_object_mut()
+                    .expect("tool execution result must be a JSON object")
+                    .insert("session_id".into(), json!(session_id));
                 Ok(
                     ToolExecutionInterceptOutcome::from(next_value).with_pending_mark(
                         PendingMarkSpec::builder()
@@ -3846,6 +3854,7 @@ fn tool_invoke(
             tool_name: "tool".into(),
             value: Some(json_env(value)),
             tool_call_id: None,
+            session_id: None,
         })),
         credentials: Some(pb::Credentials {
             activation_id: ACTIVATION_ID.into(),

@@ -1359,6 +1359,7 @@ async fn callback_helpers_cover_worker_response_edges() {
             "lookup",
             json!({}),
             None,
+            None,
             Arc::new(|args| Box::pin(async move { Ok(ToolExecutionResult::new(args)) })),
         )
         .await
@@ -1370,6 +1371,7 @@ async fn callback_helpers_cover_worker_response_edges() {
             "tool_intercept_invalid_result",
             "lookup",
             json!({}),
+            None,
             None,
             Arc::new(|args| Box::pin(async move { Ok(ToolExecutionResult::new(args)) })),
         )
@@ -2062,7 +2064,7 @@ async fn callback_timeout_sends_explicit_worker_cancellation() {
             "timeout",
             RegistrationSurface::ToolRequestIntercept,
             None,
-            Some(invoke_request_payload_tool("tool", json!({}), None)),
+            Some(invoke_request_payload_tool("tool", json!({}), None, None)),
         )
         .expect("worker invocation request should build");
     let invocation_id = request.invocation_id.clone();
@@ -2512,7 +2514,7 @@ async fn dropping_callback_future_cancels_worker_and_cleans_host_state() {
             "cancel",
             RegistrationSurface::ToolExecutionIntercept,
             Some(continuation_id),
-            Some(invoke_request_payload_tool("tool", json!({}), None)),
+            Some(invoke_request_payload_tool("tool", json!({}), None, None)),
         )
         .expect("worker invocation request should build");
     let scope_stack_id = request
@@ -5562,7 +5564,7 @@ async fn scope_stack_snapshot_revokes_before_cancellation_rpc_and_expires_after_
             "snapshot-cancel",
             RegistrationSurface::ToolRequestIntercept,
             None,
-            Some(invoke_request_payload_tool("tool", json!({}), None)),
+            Some(invoke_request_payload_tool("tool", json!({}), None, None)),
         )
         .unwrap();
     let context = request.scope.clone().unwrap();
@@ -6492,6 +6494,7 @@ fn received_invocation(v: pb::InvokeRequest) -> PreparedInvocation {
                     tool_name: v.tool_name,
                     value: v.args,
                     tool_call_id: v.tool_call_id,
+                    session_id: v.session_id,
                 }),
             )
         }
@@ -6579,6 +6582,7 @@ fn received_tool(v: pb::ToolValueInvocation) -> invoke_request_payload::Payload 
         tool_name: v.tool_name,
         value: v.value,
         tool_call_id: None,
+        session_id: None,
     })
 }
 fn received_stream_invocation(v: pb::InvokeStreamRequest) -> PreparedInvocation {
@@ -6719,7 +6723,7 @@ impl WorkerPluginCallback {
                     })),
                 }))
             }
-            _ => invoke_request_payload_tool("tool", json!({}), None),
+            _ => invoke_request_payload_tool("tool", json!({}), None, None),
         });
         self.base_request(
             name,

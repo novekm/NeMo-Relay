@@ -1021,10 +1021,7 @@ pub async fn tool_call_execute(params: ToolCallExecuteParams) -> Result<ToolExec
                         .registry_snapshot(&[RuntimeRegistrationKind::ToolExecutionIntercept]);
                     let execution_context = ToolExecutionContext::new(execution_name, Json::Null)
                         .with_tool_call_id(execution_tool_call_id)
-                        .with_session_id(
-                            crate::api::shared::resolve_agent_session_ids()
-                                .map(|(session_id, _)| session_id),
-                        );
+                        .with_session_id(crate::api::runtime::current_agent_session_id());
                     state.tool_build_execution_chain(&execution_context, func, &scope_local_refs)
                 } else {
                     Arc::new(move |args| {

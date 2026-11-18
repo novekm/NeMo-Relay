@@ -50,3 +50,12 @@ pub use subscriber_dispatcher::flush_subscribers;
 
 /// Resolve the active parent for a lifecycle operation.
 pub use super::shared::resolve_parent_uuid;
+
+/// Return the session ID of the nearest Agent scope on the current scope stack.
+///
+/// It is the `session_id` in that scope's metadata, or the scope's name when the
+/// metadata has none. Returns `None` outside an Agent scope.
+#[must_use]
+pub fn current_agent_session_id() -> Option<String> {
+    super::shared::resolve_agent_session_ids().map(|(session_id, _)| session_id)
+}

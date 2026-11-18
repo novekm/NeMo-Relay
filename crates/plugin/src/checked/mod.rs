@@ -909,6 +909,7 @@ impl PluginContext<'_> {
         Fut: Future<Output = Result<ToolExecutionInterceptOutcome>> + Send + 'static,
     {
         let callback = Arc::new(callback);
+        let runtime = self.runtime.clone();
         self.unary(
             name,
             a::Surface::ToolExecutionIntercept,
@@ -916,12 +917,15 @@ impl PluginContext<'_> {
             false,
             Arc::new(move |i, _next| {
                 let callback = callback.clone();
+                let runtime = runtime.clone();
                 Box::pin(async move {
                     let value = callback(
                         ToolExecutionContext {
                             tool_name: i.name.to_string(),
                             args: from_abi(i.value)?,
                             tool_call_id: i.tool_call_id.map(|v| v.to_string()),
+                            // Runs under the invocation's scope, which the callback poll has entered.
+                            session_id: runtime.current_session_id(),
                         },
                         ToolNext(Arc::new(_next.ok_or("missing tool continuation")?)),
                     )

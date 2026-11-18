@@ -61,6 +61,7 @@ impl TryFrom<wire::InvokeRequest> for CallbackInvocation {
                         tool_name: v.tool_name,
                         value: required_json::<Json>(v.args, "tool args")?,
                         tool_call_id: v.tool_call_id,
+                        session_id: v.session_id,
                     }),
                 )
             }
@@ -148,5 +149,6 @@ fn tool(v: wire::ToolValueInvocation) -> Result<CallbackPayload> {
         tool_name: v.tool_name,
         value: required_json::<Json>(v.value, "tool value")?,
         tool_call_id: None,
+        session_id: None,
     }))
 }

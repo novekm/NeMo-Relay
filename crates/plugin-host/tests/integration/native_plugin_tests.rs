@@ -373,6 +373,10 @@ async fn sdk_cdylib_assert_behavior() {
     assert_eq!(rewritten["native_plugin"], true);
     assert_eq!(tool_result.result["tool_callback"], true);
     assert_eq!(tool_result.result["native_plugin_tool_execution"], true);
+    assert_eq!(
+        tool_result.result["native_plugin_session_id"],
+        "native-plugin-test-outer"
+    );
     assert_eq!(tool_result.annotation, Some(json!({"source": "provider"})));
     assert_eq!(
         tool_callback_calls.load(std::sync::atomic::Ordering::SeqCst),

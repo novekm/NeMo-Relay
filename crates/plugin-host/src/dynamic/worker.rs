@@ -1890,6 +1890,7 @@ impl WorkerPluginInstance {
                     let callback_name = callback_name.clone();
                     let tool_name = context.tool_name().to_owned();
                     let tool_call_id = context.tool_call_id().map(str::to_owned);
+                    let session_id = context.session_id().map(str::to_owned);
                     let value = context.into_args();
                     Box::pin(async move {
                         instance
@@ -1898,6 +1899,7 @@ impl WorkerPluginInstance {
                                 &tool_name,
                                 value,
                                 tool_call_id.as_deref(),
+                                session_id.as_deref(),
                                 next,
                             )
                             .await
@@ -2484,7 +2486,7 @@ impl WorkerPluginCallback {
             registration_name,
             surface,
             continuation_id,
-            Some(invoke_request_payload_tool(tool_name, value, None)),
+            Some(invoke_request_payload_tool(tool_name, value, None, None)),
         )?;
         json_from_invoke_response(self.invoke_async(request).await?)
     }
@@ -2499,7 +2501,7 @@ impl WorkerPluginCallback {
             registration_name,
             RegistrationSurface::ToolConditionalExecutionGuardrail,
             None,
-            Some(invoke_request_payload_tool(tool_name, value, None)),
+            Some(invoke_request_payload_tool(tool_name, value, None, None)),
         )?;
         guardrail_from_invoke_response(self.invoke_async(request).await?)
     }
@@ -2510,6 +2512,7 @@ impl WorkerPluginCallback {
         tool_name: &str,
         value: Json,
         tool_call_id: Option<&str>,
+        session_id: Option<&str>,
         next: ToolExecutionNextFn,
     ) -> FlowResult<ToolExecutionInterceptOutcome> {
         let continuation_id = self
@@ -2519,7 +2522,12 @@ impl WorkerPluginCallback {
             registration_name,
             RegistrationSurface::ToolExecutionIntercept,
             Some(continuation_id),
-            Some(invoke_request_payload_tool(tool_name, value, tool_call_id)),
+            Some(invoke_request_payload_tool(
+                tool_name,
+                value,
+                tool_call_id,
+                session_id,
+            )),
         )?;
         let response = self.invoke_async(request).await?;
         match response.result {
@@ -5368,11 +5376,13 @@ fn invoke_request_payload_tool(
     tool_name: &str,
     value: Json,
     tool_call_id: Option<&str>,
+    session_id: Option<&str>,
 ) -> invoke_request_payload::Payload {
     invoke_request_payload::Payload::Tool(ToolInvocation {
         tool_name: tool_name.into(),
         value: Some(encode_json(JSON_SCHEMA, &value)),
         tool_call_id: tool_call_id.map(Into::into),
+        session_id: session_id.map(Into::into),
     })
 }
 
