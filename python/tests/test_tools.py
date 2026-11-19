@@ -695,6 +695,28 @@ class TestToolIntercepts:
         assert seen["tool_call_id"] == "call-abc123"
         assert seen["arguments"] == {"value": 42}
 
+    async def test_execution_intercept_receives_session_id_of_enclosing_agent_scope(self) -> None:
+        seen = []
+
+        async def context_intercept(context, next_call):
+            seen.append((context.tool_call_id, context.session_id))
+            downstream = await next_call(context.args)
+            return ToolExecutionInterceptOutcome(downstream.result)
+
+        intercepts.register_tool_execution("py_exec_session", 1, context_intercept)
+        try:
+            await tools.execute("ctx_tool", {}, lambda args: ToolExecutionResult(args), tool_call_id="outside")
+            agent = scope.push("agent-name", ScopeType.Agent, metadata={"session_id": "session-1"})
+            try:
+                await tools.execute("ctx_tool", {}, lambda args: ToolExecutionResult(args), tool_call_id="first")
+                await tools.execute("ctx_tool", {}, lambda args: ToolExecutionResult(args), tool_call_id="second")
+            finally:
+                scope.pop(agent)
+        finally:
+            assert intercepts.deregister_tool_execution("py_exec_session")
+
+        assert seen == [("outside", None), ("first", "session-1"), ("second", "session-1")]
+
     async def test_execution_intercept_tool_call_id_is_none_when_absent(self) -> None:
         seen = {}
 

@@ -261,6 +261,70 @@ fn execution_options_select_stages_and_preserve_results_and_lifecycle() {
 }
 
 #[test]
+fn execution_intercept_sees_the_session_of_the_enclosing_agent_scope() {
+    use crate::api::registry::register_tool_execution_intercept;
+    use crate::api::scope::{PopScopeParams, PushScopeParams, ScopeType, pop_scope, push_scope};
+    use crate::api::tool::ToolExecutionResult;
+
+    let _guard = lock_global_runtime();
+    reset_global();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    register_tool_execution_intercept(
+        "session-probe",
+        0,
+        Arc::new(move |context, next| {
+            let captured = captured.clone();
+            Box::pin(async move {
+                captured.lock().unwrap().push((
+                    context.tool_call_id().map(str::to_string),
+                    context.session_id().map(str::to_string),
+                ));
+                Ok(next(context.args().clone()).await?.into())
+            })
+        }),
+    )
+    .unwrap();
+    let run = |call_id: &str| {
+        let params = ToolCallExecuteParams::builder()
+            .name("lookup")
+            .args(json!({}))
+            .tool_call_id_opt(Some(call_id.to_string()))
+            .func(Arc::new(|_| {
+                Box::pin(async { Ok(ToolExecutionResult::new(json!({}))) })
+            }))
+            .build();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tool_call_execute(params))
+            .unwrap();
+    };
+
+    run("outside");
+    let agent = push_scope(
+        PushScopeParams::builder()
+            .name("agent-name")
+            .scope_type(ScopeType::Agent)
+            .metadata(json!({"session_id": "session-1"}))
+            .build(),
+    )
+    .unwrap();
+    run("first");
+    run("second");
+    pop_scope(PopScopeParams::builder().handle_uuid(&agent.uuid).build()).unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (Some("outside".to_string()), None),
+            (Some("first".to_string()), Some("session-1".to_string())),
+            (Some("second".to_string()), Some("session-1".to_string())),
+        ]
+    );
+    reset_global();
+}
+
+#[test]
 fn required_tool_checks_refuse_when_a_captured_check_is_gone() {
     use super::{bind_required_tool_checks, tool_conditional_execution_required};
     use crate::api::registry::{

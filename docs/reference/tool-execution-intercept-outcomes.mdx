@@ -194,18 +194,24 @@ when materialized.
 
 Beginning with Relay 0.9, every tool execution intercept receives the tool
 call's context instead of separate tool-name and argument parameters. The
-context carries three fields:
+context carries three fields in every binding, and a fourth in Rust and Python:
 
 | Field | Description |
 | --- | --- |
 | `tool_name` | Name of the tool being executed. |
 | `args` | JSON argument payload entering this intercept. |
 | `tool_call_id` | Provider-issued correlation identifier recorded on the managed tool call, or absent when the call did not record one. |
+| `session_id` | Rust and Python only. ID of the agent session the call belongs to: the `session_id` in the nearest Agent scope's metadata, or that scope's name. Absent outside an Agent scope. |
 
 `tool_call_id` is the same identifier that Relay records on tool lifecycle
 events. An intercept that completes execution itself, without invoking the
 remaining chain, uses it to associate its result with the originating tool
 call.
+
+`session_id` lets an intercept group the calls it sees by session. Relay keeps no
+call history, so key your own record on `session_id` and `tool_call_id`. Native
+and worker plugins receive it too; the typed worker protocol carries it in the
+optional `session_id` of `ToolExecutionInvocation`.
 
 The existing registration names now use the context callback. Scope-local and
 plugin-context registrations follow the same naming.

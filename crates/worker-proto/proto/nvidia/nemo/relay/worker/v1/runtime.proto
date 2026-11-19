@@ -134,6 +134,8 @@ message ToolExecutionInvocation {
   optional string tool_call_id = 3;
   // Host-issued continuation bound to the active callback; reject expired or foreign identities.
   string continuation_id = 4 [(buf.validate.field).string = {min_len: 1}];
+  // Optional ID of the agent session the call belongs to; absent outside an Agent scope.
+  optional string session_id = 5;
 }
 
 // Asks a conditional callback whether selected middleware registrations may execute.

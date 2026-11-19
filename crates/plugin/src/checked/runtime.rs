@@ -79,6 +79,13 @@ impl PluginRuntime {
     ) -> Result<Vec<RuntimeRegistrationIdentity>> {
         self.call("registry.list", kinds)
     }
+    /// Return the ID of the agent session the current call belongs to.
+    ///
+    /// `None` outside an Agent scope, and when the host is older than this SDK
+    /// and does not know the operation.
+    pub fn current_session_id(&self) -> Option<String> {
+        self.call("session.current", Json::Null).ok().flatten()
+    }
     pub fn scope_stack_active(&self) -> bool {
         self.call("scope.active", Json::Null).unwrap_or(false)
     }

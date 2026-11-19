@@ -358,6 +358,11 @@ impl HostRuntime {
             "scope.active" => Ok(json!(scope_stack_active())),
             "scope.snapshot" => serde_json::to_value(current_scope_stack_snapshot()?).map_err(err),
             "scope.current" => Ok(json!({"uuid":get_handle()?.uuid})),
+            "session.current" => Ok(json!(
+                scope_stack_active()
+                    .then(current_agent_session_id)
+                    .flatten()
+            )),
             "scope.push" => {
                 let scope_type = serde_json::from_value(args["scope_type"].clone()).map_err(err)?;
                 let attributes = args

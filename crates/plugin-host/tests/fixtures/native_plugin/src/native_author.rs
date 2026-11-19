@@ -393,6 +393,7 @@ fn register_fixture_tool_execution(
         move |context, next| {
             let runtime = runtime.clone();
             async move {
+                let session_id = context.session_id.clone();
                 let args = context.args;
                 let args = mark_json(args, "native_plugin_tool_execution_request");
                 let result = if args
@@ -449,6 +450,9 @@ fn register_fixture_tool_execution(
                 };
                 let mut result = result;
                 result.result = mark_json(result.result, "native_plugin_tool_execution");
+                if let Json::Object(object) = &mut result.result {
+                    object.insert("native_plugin_session_id".into(), json!(session_id));
+                }
                 Ok(
                     ToolExecutionInterceptOutcome::from(result).with_pending_mark(
                         PendingMarkSpec::builder()

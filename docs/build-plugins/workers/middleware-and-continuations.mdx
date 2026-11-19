@@ -294,10 +294,11 @@ Relay does not expose its result to the application. Its failure is deliberately
 A worker registers a tool execution intercept through
 `register_tool_execution_intercept`, whose callback receives
 `(context, next_call)`. The `ToolExecutionContext` carries `tool_name`,
-`args`, and the managed `tool_call_id`, which the host sends in the
-existing `ToolInvocation.tool_call_id` protobuf field. Use it when a worker
-completes execution itself and must still correlate its result with the
-originating tool call.
+`args`, the managed `tool_call_id`, and `session_id`, which the host sends in the
+`ToolExecutionInvocation.tool_call_id` and `session_id` protobuf fields. Use
+`tool_call_id` when a worker completes execution itself and must still correlate
+its result with the originating tool call. `session_id` is the session of the
+agent scope the call runs in and is absent outside one.
 
 `ToolNext`, `LlmNext`, and `LlmStreamNext` are host proxies identified by an opaque
 continuation ID. Calling one issues a host-runtime RPC under the scope snapshot captured

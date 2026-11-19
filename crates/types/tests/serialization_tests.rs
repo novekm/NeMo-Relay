@@ -900,10 +900,12 @@ fn tool_execution_context_debug_omits_arguments() {
         tool_name: "lookup".into(),
         args: json!({"secret": "credential"}),
         tool_call_id: Some("call-1".into()),
+        session_id: Some("session-1".into()),
     };
     let debug = format!("{context:?}");
     assert!(debug.contains("lookup"));
     assert!(debug.contains("call-1"));
+    assert!(debug.contains("session-1"));
     assert!(!debug.contains("secret"));
     assert!(!debug.contains("credential"));
 }

@@ -3062,6 +3062,7 @@ impl WorkerService {
             tool_name: payload.tool_name,
             args: payload.value,
             tool_call_id: payload.tool_call_id,
+            session_id: payload.session_id,
         };
         let future = with_thread_scope(scope, || handler(context, next));
         tool_execution_response(future.await?)
@@ -3357,6 +3358,7 @@ struct ToolPayload {
     tool_name: String,
     value: Json,
     tool_call_id: Option<String>,
+    session_id: Option<String>,
 }
 
 #[derive(Default)]

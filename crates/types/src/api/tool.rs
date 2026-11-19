@@ -49,6 +49,9 @@ pub struct ToolExecutionContext {
     pub args: Json,
     /// Provider-issued tool-call correlation identifier, when supplied.
     pub tool_call_id: Option<String>,
+    /// ID of the agent session the call belongs to, when the host supplies it.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 impl std::fmt::Debug for ToolExecutionContext {
@@ -57,6 +60,7 @@ impl std::fmt::Debug for ToolExecutionContext {
             .debug_struct("ToolExecutionContext")
             .field("tool_name", &self.tool_name)
             .field("tool_call_id", &self.tool_call_id)
+            .field("session_id", &self.session_id)
             .finish_non_exhaustive()
     }
 }
@@ -84,6 +88,15 @@ impl ToolExecutionContext {
     #[must_use]
     pub fn tool_call_id(&self) -> Option<&str> {
         self.tool_call_id.as_deref()
+    }
+
+    /// Returns the ID of the agent session the call belongs to.
+    ///
+    /// It is `None` outside an Agent scope, and when the host is older than
+    /// the SDK and does not report a session.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
     }
 }
 

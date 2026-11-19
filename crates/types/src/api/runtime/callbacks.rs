@@ -146,12 +146,15 @@ pub type ToolExecutionNextFn = Arc<
 /// intercept, and the provider-issued tool-call correlation identifier recorded
 /// on the managed tool handle. Intercepts that complete execution without
 /// invoking the remaining chain use `tool_call_id` to associate their result
-/// with the originating tool call.
+/// with the originating tool call. The context also carries the identifier of
+/// the agent session the call belongs to, so an intercept can group the calls
+/// it sees by session.
 #[derive(Clone, Default)]
 pub struct ToolExecutionContext {
     tool_name: String,
     args: Json,
     tool_call_id: Option<String>,
+    session_id: Option<String>,
 }
 
 impl std::fmt::Debug for ToolExecutionContext {
@@ -160,6 +163,7 @@ impl std::fmt::Debug for ToolExecutionContext {
             .debug_struct("ToolExecutionContext")
             .field("tool_name", &self.tool_name)
             .field("tool_call_id", &self.tool_call_id)
+            .field("session_id", &self.session_id)
             .finish_non_exhaustive()
     }
 }
@@ -172,7 +176,15 @@ impl ToolExecutionContext {
             tool_name: tool_name.into(),
             args,
             tool_call_id: None,
+            session_id: None,
         }
+    }
+
+    /// Attach the identifier of the agent session the call belongs to.
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
+        self.session_id = session_id;
+        self
     }
 
     /// Attach the provider-issued tool-call correlation identifier.
@@ -213,6 +225,16 @@ impl ToolExecutionContext {
     #[must_use]
     pub fn tool_call_id(&self) -> Option<&str> {
         self.tool_call_id.as_deref()
+    }
+
+    /// Return the identifier of the agent session the call belongs to, when
+    /// the call runs inside an Agent scope.
+    ///
+    /// It is the session ID in the nearest Agent scope's metadata, or that
+    /// scope's name when the metadata carries none.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
     }
 }
 

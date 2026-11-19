@@ -625,6 +625,12 @@ class ToolExecutionContext:
     the managed tool call, or ``None`` when the call did not record one. It
     lets an intercept that completes execution without invoking the remaining
     chain associate its result with the originating tool call.
+
+    ``session_id`` identifies the agent session the call belongs to: the
+    ``session_id`` in the nearest Agent scope's metadata, else that scope's
+    name. It is ``None`` outside an Agent scope. Relay keeps no call history;
+    an intercept that needs the earlier calls of a session keys its own record
+    on ``session_id``.
     """
     @property
     def tool_name(self) -> str: ...
@@ -632,6 +638,8 @@ class ToolExecutionContext:
     def args(self) -> _Json: ...
     @property
     def tool_call_id(self) -> str | None: ...
+    @property
+    def session_id(self) -> str | None: ...
 
 class ToolExecutionInterceptOutcome:
     """Canonical result returned by a tool execution intercept.
