@@ -296,6 +296,8 @@ fn scope_stack_snapshot_is_nonactivating_and_detached() {
                 vec![root_uuid, agent.uuid, function.uuid, tool.uuid]
             );
             assert_eq!(before_pop.scopes[3].scope_type, ScopeType::Tool);
+            assert_eq!(before_pop.scopes[1].name, "agent");
+            assert_eq!(before_pop.scopes[3].name, "tool");
             assert_eq!(current_scope_stack_snapshot().unwrap().unwrap(), before_pop);
             pop_scope(PopScopeParams::builder().handle_uuid(&tool.uuid).build()).unwrap();
             assert_eq!(
@@ -485,4 +487,27 @@ fn scope_stack_snapshot_owned_values_survive_stack_drop() {
     );
     let serialized = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(serialized["scopes"][0]["scope_id"], root_uuid.to_string());
+}
+
+#[test]
+fn scope_stack_snapshot_carries_the_metadata_the_host_pushed_with_the_scope() {
+    use crate::api::runtime::{create_scope_stack, current_scope_stack_snapshot, with_scope_stack};
+    use crate::api::scope::{PushScopeParams, ScopeType, push_scope};
+    let stack = create_scope_stack();
+    with_scope_stack(stack, || {
+        let metadata = serde_json::json!({"run_id": "r1", "agent_name": "agent-1", "agent_digest": "sha256:abc"});
+        push_scope(
+            PushScopeParams::builder()
+                .name("agent-1")
+                .scope_type(ScopeType::Agent)
+                .metadata(metadata.clone())
+                .build(),
+        )
+        .unwrap();
+        let snapshot = current_scope_stack_snapshot().unwrap().unwrap();
+        let agent = snapshot.scopes.last().unwrap();
+        assert_eq!(agent.name, "agent-1");
+        assert_eq!(agent.metadata, Some(metadata));
+        assert_eq!(snapshot.scopes[0].metadata, None);
+    });
 }

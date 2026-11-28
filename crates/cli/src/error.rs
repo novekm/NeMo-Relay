@@ -103,6 +103,11 @@ impl McpFailureReason {
 pub(crate) enum CliError {
     #[error("guardrail rejected: {0}")]
     GuardrailRejected(String),
+    /// A policy denial on a route whose client treats 403 as an authentication failure and
+    /// retries (Amazon Bedrock). Answered as a 400 so the client stops at the first attempt and
+    /// shows the reason.
+    #[error("request denied by policy: {0}")]
+    PolicyRefusal(String),
     #[error("invalid hook payload: {0}")]
     InvalidPayload(String),
     #[error("payload too large: {0}")]
@@ -173,7 +178,7 @@ impl CliError {
 
     pub(crate) fn log_kind(&self) -> &'static str {
         match self {
-            Self::GuardrailRejected(_) => "guardrail_rejected",
+            Self::GuardrailRejected(_) | Self::PolicyRefusal(_) => "guardrail_rejected",
             Self::InvalidPayload(_) => "invalid_payload",
             Self::PayloadTooLarge(_) => "payload_too_large",
             Self::Unauthorized(_) => "unauthorized",
@@ -196,7 +201,7 @@ impl CliError {
 
     pub(crate) fn guardrail_rejection_reason(&self) -> Option<&str> {
         match self {
-            Self::GuardrailRejected(reason) => Some(reason),
+            Self::GuardrailRejected(reason) | Self::PolicyRefusal(reason) => Some(reason),
             Self::Flow(FlowError::GuardrailRejected(reason)) => Some(reason),
             Self::McpFailure { source, .. } => source.guardrail_rejection_reason(),
             Self::HookDelivery { source } => source.guardrail_rejection_reason(),
@@ -229,7 +234,9 @@ impl IntoResponse for CliError {
     fn into_response(self) -> Response {
         let message = self.to_string();
         let guardrail_reason = self.guardrail_rejection_reason().map(ToOwned::to_owned);
-        let status = if guardrail_reason.is_some() {
+        let status = if matches!(self, Self::PolicyRefusal(_)) {
+            StatusCode::BAD_REQUEST
+        } else if guardrail_reason.is_some() {
             StatusCode::FORBIDDEN
         } else {
             response_status(&self)
@@ -246,10 +253,20 @@ impl IntoResponse for CliError {
         if let Some(reason) = guardrail_reason {
             error.insert("reason".to_string(), json!(reason));
         }
-        let body = Json(json!({
-            "error": Value::Object(error)
-        }));
-        (status, body).into_response()
+        let mut body = Map::from_iter([("error".to_string(), Value::Object(error))]);
+        if matches!(self, Self::PolicyRefusal(_)) {
+            // Bedrock's own error body is {"message": ...}; clients that read it find the reason.
+            body.insert("message".to_string(), json!(message));
+        }
+        let mut response = (status, Json(Value::Object(body))).into_response();
+        if matches!(self, Self::PolicyRefusal(_)) {
+            // The Anthropic SDK inside Claude Code reads this header and does not retry the request.
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-should-retry"),
+                axum::http::HeaderValue::from_static("false"),
+            );
+        }
+        response
     }
 }
 

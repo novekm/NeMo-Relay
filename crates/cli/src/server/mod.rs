@@ -941,6 +941,11 @@ fn router_with_state(state: AppState) -> Router {
             post(gateway::unmanaged_passthrough),
         )
         .route("/v1/messages", post(gateway::passthrough))
+        .route("/model/{model_id}/invoke", post(gateway::passthrough))
+        .route(
+            "/model/{model_id}/invoke-with-response-stream",
+            post(gateway::passthrough),
+        )
         .route("/v1/messages/count_tokens", post(gateway::passthrough))
         .route("/v1/models", get(gateway::models))
         .route(

@@ -4100,3 +4100,19 @@ async fn http_model_hosts_final_dispatch_blocks_rewrites_and_strips_custom_auth(
         }
     }
 }
+
+#[test]
+fn bedrock_paths_are_routes_with_or_without_the_capability_rewrite() {
+    assert_eq!(
+        ProviderRoute::from_path(
+            "/v1/model/us.anthropic.claude-haiku-5-5/invoke-with-response-stream"
+        ),
+        Some(ProviderRoute::BedrockInvokeStream)
+    );
+    assert_eq!(
+        ProviderRoute::from_path("/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/invoke"),
+        Some(ProviderRoute::BedrockInvoke)
+    );
+    assert_eq!(ProviderRoute::from_path("/model/x/y/invoke"), None);
+    assert_eq!(ProviderRoute::from_path("/model/x/converse"), None);
+}

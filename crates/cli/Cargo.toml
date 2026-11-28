@@ -28,6 +28,12 @@ __test-cli-port-override = []
 __skip-implicit-config = ["nemo-relay/__skip-implicit-config"]
 
 [dependencies]
+# Amazon Bedrock runtime requests are signed with the official AWS crates; credentials come from the
+# AWS SDK default provider chain (environment, container credentials / Pod Identity, web identity,
+# profile files, IMDS). SSO and credential-process providers are left out.
+aws-config = { version = "1.13.3", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
+aws-credential-types = "1.3.1"
+aws-sigv4 = { version = "1.6.6", default-features = false, features = ["sign-http", "http1"] }
 nemo-relay = { workspace = true, features = ["guardrails-remote", "object-store", "worker-grpc", "__internal-gateway"] }
 nemo-relay-adaptive = { workspace = true, features = ["redis-backend"] }
 nemo-relay-pii-redaction.workspace = true

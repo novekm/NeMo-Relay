@@ -64,13 +64,22 @@ pub(super) async fn prepare_gateway_request(
     let body_bytes = axum::body::to_bytes(body, config.max_passthrough_body_bytes)
         .await
         .map_err(passthrough_body_error)?;
-    let request_json = request_body_for_observability(
+    let mut request_json = request_body_for_observability(
         &body_bytes,
         &parts.headers,
         config.max_passthrough_body_bytes,
     )
     .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
     .unwrap_or(Value::Null);
+    // A Bedrock body carries no `model`: it is in the path. The plugins and the events see it as
+    // `content.model`; the forwarded body has it removed again before it is signed.
+    if provider.is_bedrock()
+        && let Some(object) = request_json.as_object_mut()
+        && !object.contains_key("model")
+        && let Some(model) = super::routes::bedrock_model_id(provider_path)
+    {
+        object.insert("model".into(), Value::String(model));
+    }
     let path_and_query = provider_path_and_query(provider_path, parts.uri.query());
     // Agent-implied routing first, so an existing harness override keeps its exact behavior; a
     // request that names its own upstream is consulted only when nothing else claimed the route.
@@ -147,10 +156,12 @@ pub(super) async fn prepare_gateway_request(
     authorization.source_credential = authorization
         .source_credential
         .after_source_normalization(&parts.headers);
-    let streaming = request_json
-        .get("stream")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // Bedrock chooses streaming by the operation in the path; its body has no `stream` key.
+    let streaming = provider == ProviderRoute::BedrockInvokeStream
+        || request_json
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     Ok(PreparedGatewayRequest {
         method: parts.method,
         headers: parts.headers,

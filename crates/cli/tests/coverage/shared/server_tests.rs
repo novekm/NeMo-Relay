@@ -7644,3 +7644,657 @@ async fn http_model_hosts_router_forwards_content_without_any_credential_headers
     );
     server.abort();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Amazon Bedrock runtime routes: `/model/<id>/invoke` and `/invoke-with-response-stream`.
+// One fake Bedrock upstream serves every test of this group; tests tell their requests apart by a
+// marker in the prompt. The fake verifies the SigV4 signature it receives against the test keys.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct BedrockSeen {
+    path: String,
+    marker: String,
+    signature_valid: bool,
+    signed_with_token: bool,
+    keys: Vec<String>,
+}
+
+static BEDROCK_FAKE: std::sync::OnceLock<(String, Arc<std::sync::Mutex<Vec<BedrockSeen>>>)> =
+    std::sync::OnceLock::new();
+
+const BEDROCK_TEST_AKID: &str = "AKIDTESTBEDROCK";
+const BEDROCK_TEST_SECRET: &str = "test-secret-for-the-fake-bedrock";
+const BEDROCK_TEST_TOKEN: &str = "test-session-token";
+
+fn bedrock_message_json() -> Value {
+    json!({
+        "id": "msg_fake", "type": "message", "role": "assistant", "model": "claude-fake",
+        "content": [{"type": "text", "text": "hello from fake bedrock"}],
+        "stop_reason": "end_turn", "stop_sequence": null,
+        "usage": {"input_tokens": 3, "output_tokens": 4}
+    })
+}
+
+fn bedrock_stream_events() -> Vec<Value> {
+    vec![
+        json!({"type": "message_start", "message": {"id": "msg_fake", "type": "message", "role": "assistant",
+            "model": "claude-fake", "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 3, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello from "}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "fake bedrock"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+            "usage": {"output_tokens": 4}}),
+        json!({"type": "message_stop"}),
+    ]
+}
+
+fn bedrock_fake() -> &'static (String, Arc<std::sync::Mutex<Vec<BedrockSeen>>>) {
+    BEDROCK_FAKE.get_or_init(|| {
+        let seen: Arc<std::sync::Mutex<Vec<BedrockSeen>>> = Arc::default();
+        let log = seen.clone();
+        let handler = move |request: Request<Body>| {
+            let log = log.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = body.collect().await.unwrap().to_bytes();
+                let headers = &parts.headers;
+                let header = |name: &str| {
+                    headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                };
+                let host = header("host").to_string();
+                let credentials = crate::aws_bedrock::handwritten::sigv4::AwsCredentials {
+                    access_key_id: BEDROCK_TEST_AKID.into(),
+                    secret_access_key: BEDROCK_TEST_SECRET.into(),
+                    session_token: Some(BEDROCK_TEST_TOKEN.into()),
+                };
+                let expected = crate::aws_bedrock::handwritten::sigv4::sign(
+                    &credentials,
+                    &crate::aws_bedrock::handwritten::sigv4::SigningRequest {
+                        method: "POST",
+                        host: &host,
+                        wire_path: parts.uri.path(),
+                        query: parts.uri.query().unwrap_or(""),
+                        body: &body,
+                        region: "us-east-1",
+                        service: "bedrock",
+                        amz_date: header("x-amz-date"),
+                    },
+                );
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                log.lock().unwrap().push(BedrockSeen {
+                    path: parts.uri.path().to_string(),
+                    marker: {
+                        let content = &payload["messages"][0]["content"];
+                        content
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| content[0]["text"].as_str().map(str::to_string))
+                            .unwrap_or_default()
+                    },
+                    signature_valid: header("authorization") == expected.authorization,
+                    signed_with_token: header("x-amz-security-token") == BEDROCK_TEST_TOKEN,
+                    keys: payload.as_object().map_or_else(Vec::new, |object| {
+                        let mut keys: Vec<String> = object.keys().cloned().collect();
+                        keys.sort();
+                        keys
+                    }),
+                });
+                if parts.uri.path().ends_with("/invoke-with-response-stream") {
+                    let wire: Vec<u8> = bedrock_stream_events()
+                        .iter()
+                        .flat_map(|event| {
+                            crate::aws_bedrock::eventstream::chunk_frame(&event.to_string())
+                        })
+                        .collect();
+                    axum::response::Response::builder()
+                        .header("content-type", "application/vnd.amazon.eventstream")
+                        .body(Body::from(wire))
+                        .unwrap()
+                } else {
+                    axum::response::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from(bedrock_message_json().to_string()))
+                        .unwrap()
+                }
+            }
+        };
+        let app = Router::new().route("/{*path}", axum::routing::any(handler));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        // The fake lives on its own thread and runtime, so it outlives every test's runtime.
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = TcpListener::from_std(listener).unwrap();
+                    axum::serve(listener, app).await.unwrap();
+                });
+        });
+        // SAFETY: set once, before any request in this group reads the process environment.
+        unsafe {
+            std::env::set_var("NEMO_RELAY_BEDROCK_BASE_URL", format!("http://{address}"));
+            std::env::set_var("AWS_ACCESS_KEY_ID", BEDROCK_TEST_AKID);
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", BEDROCK_TEST_SECRET);
+            std::env::set_var("AWS_SESSION_TOKEN", BEDROCK_TEST_TOKEN);
+            std::env::set_var("AWS_REGION", "us-east-1");
+        }
+        (format!("http://{address}"), seen)
+    })
+}
+
+fn bedrock_audit_path() -> &'static std::path::PathBuf {
+    static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let path =
+            std::env::temp_dir().join(format!("relay-bedrock-audit-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: set once before any request of this group is made.
+        unsafe { std::env::set_var("NEMO_RELAY_BEDROCK_AUDIT_FILE", &path) };
+        path
+    })
+}
+
+fn bedrock_request(path: &str, marker: &str) -> Request<Body> {
+    // The shape Claude Code sends in Bedrock mode: no `model`, no `stream`, `anthropic_version` set.
+    Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "anthropic_version": "bedrock-2023-05-31",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": marker}],
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+fn bedrock_seen_for(marker: &str) -> Vec<BedrockSeen> {
+    bedrock_fake()
+        .1
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.marker == marker)
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn bedrock_invoke_is_signed_with_the_process_credentials_and_answered_as_json() {
+    bedrock_fake();
+    let marker = "bedrock-buffered-signed";
+    let response = router(test_config())
+        .oneshot(bedrock_request(
+            "/model/us.anthropic.claude-haiku-5-5/invoke",
+            marker,
+        ))
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["content"][0]["text"], json!("hello from fake bedrock"));
+    let seen = bedrock_seen_for(marker);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/model/us.anthropic.claude-haiku-5-5/invoke");
+    assert!(
+        seen[0].signature_valid,
+        "the signature must verify for the exact request sent"
+    );
+    assert!(seen[0].signed_with_token);
+    // Bedrock rejects `model` and `stream` in the body: the model is in the path, streaming in the operation.
+    assert!(
+        !seen[0]
+            .keys
+            .iter()
+            .any(|key| key == "model" || key == "stream"),
+        "{:?}",
+        seen[0].keys
+    );
+    assert!(
+        seen[0].keys.iter().any(|key| key == "anthropic_version"),
+        "{:?}",
+        seen[0].keys
+    );
+}
+
+#[tokio::test]
+async fn bedrock_stream_is_decoded_run_through_the_pipeline_and_answered_as_event_stream() {
+    bedrock_fake();
+    let marker = "bedrock-stream";
+    let response = router(test_config())
+        .oneshot(bedrock_request(
+            "/model/us.anthropic.claude-haiku-5-5/invoke-with-response-stream",
+            marker,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/vnd.amazon.eventstream"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = crate::aws_bedrock::eventstream::Decoder::default();
+    decoder.push(&bytes);
+    let mut text = String::new();
+    let mut types = Vec::new();
+    while let Some(frame) = decoder.next_frame().unwrap() {
+        let event: Value = serde_json::from_slice(&frame.event_json().unwrap().unwrap()).unwrap();
+        types.push(event["type"].as_str().unwrap().to_string());
+        if let Some(delta) = event["delta"]["text"].as_str() {
+            text.push_str(delta);
+        }
+    }
+    assert_eq!(text, "hello from fake bedrock");
+    assert_eq!(types.first().map(String::as_str), Some("message_start"));
+    assert_eq!(types.last().map(String::as_str), Some("message_stop"));
+    let seen = bedrock_seen_for(marker);
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].signature_valid && seen[0].signed_with_token);
+    assert!(
+        !seen[0]
+            .keys
+            .iter()
+            .any(|key| key == "model" || key == "stream"),
+        "{:?}",
+        seen[0].keys
+    );
+}
+
+#[tokio::test]
+async fn bedrock_request_reaches_the_llm_execution_plugins_and_a_denial_stops_it() {
+    bedrock_fake();
+    const INTERCEPT_NAME: &str = "cli-test-bedrock-llm-gate";
+    const DENY: &str = "bedrock-denied-by-the-gate";
+    let _ = deregister_llm_execution_intercept(INTERCEPT_NAME);
+    let _cleanup = LlmExecutionInterceptCleanup(INTERCEPT_NAME);
+    register_llm_execution_intercept(
+        INTERCEPT_NAME,
+        1,
+        Arc::new(move |_name, request, _context, next| {
+            Box::pin(async move {
+                if request.content["messages"][0]["content"].as_str() == Some(DENY) {
+                    return Err(nemo_relay::error::FlowError::InvalidArgument(
+                        "denied by the test gate".into(),
+                    ));
+                }
+                next(request).await
+            })
+        }),
+    )
+    .unwrap();
+    let denied = router(test_config())
+        .oneshot(bedrock_request(
+            "/model/us.anthropic.claude-haiku-5-5/invoke",
+            DENY,
+        ))
+        .await
+        .unwrap();
+    assert!(!denied.status().is_success(), "a denial is not a success");
+    assert!(
+        bedrock_seen_for(DENY).is_empty(),
+        "a denied request must never reach Bedrock"
+    );
+    let allowed = router(test_config())
+        .oneshot(bedrock_request(
+            "/model/us.anthropic.claude-haiku-5-5/invoke",
+            "bedrock-allowed-by-the-gate",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(bedrock_seen_for("bedrock-allowed-by-the-gate").len(), 1);
+}
+
+#[tokio::test]
+async fn bedrock_stream_denial_sends_nothing_upstream() {
+    bedrock_fake();
+    const INTERCEPT_NAME: &str = "cli-test-bedrock-llm-stream-gate";
+    const DENY: &str = "bedrock-stream-denied-by-the-gate";
+    let _ = deregister_llm_stream_execution_intercept(INTERCEPT_NAME);
+    let _cleanup = LlmStreamExecutionInterceptCleanup(INTERCEPT_NAME);
+    register_llm_stream_execution_intercept(
+        INTERCEPT_NAME,
+        1,
+        Arc::new(move |_name, request, _context, next| {
+            Box::pin(async move {
+                if request.content["messages"][0]["content"].as_str() == Some(DENY) {
+                    return Err(nemo_relay::error::FlowError::InvalidArgument(
+                        "denied by the test gate".into(),
+                    ));
+                }
+                next(request).await
+            })
+        }),
+    )
+    .unwrap();
+    let denied = router(test_config())
+        .oneshot(bedrock_request(
+            "/model/us.anthropic.claude-haiku-5-5/invoke-with-response-stream",
+            DENY,
+        ))
+        .await
+        .unwrap();
+    assert!(!denied.status().is_success());
+    assert!(bedrock_seen_for(DENY).is_empty());
+}
+
+#[tokio::test]
+async fn bedrock_plugins_see_the_model_from_the_path_and_the_session_header_but_the_body_sent_has_neither_model_nor_stream()
+ {
+    bedrock_fake();
+    const INTERCEPT_NAME: &str = "cli-test-bedrock-llm-sees-model";
+    const MARKER: &str = "bedrock-plugin-sees-model";
+    let _ = deregister_llm_execution_intercept(INTERCEPT_NAME);
+    let _cleanup = LlmExecutionInterceptCleanup(INTERCEPT_NAME);
+    let seen_by_plugin = Arc::new(std::sync::Mutex::new(None::<(Value, Value)>));
+    let record = seen_by_plugin.clone();
+    register_llm_execution_intercept(
+        INTERCEPT_NAME,
+        1,
+        Arc::new(move |_name, request, _context, next| {
+            let record = record.clone();
+            Box::pin(async move {
+                if request.content["messages"][0]["content"].as_str() == Some(MARKER) {
+                    *record.lock().unwrap() = Some((
+                        request.content["model"].clone(),
+                        request
+                            .headers
+                            .get("x-claude-code-session-id")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    ));
+                }
+                next(request).await
+            })
+        }),
+    )
+    .unwrap();
+    let mut request = bedrock_request("/model/us.anthropic.claude-haiku-5-5/invoke", MARKER);
+    request
+        .headers_mut()
+        .insert("x-claude-code-session-id", "session-123".parse().unwrap());
+    let response = router(test_config()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (model, session) = seen_by_plugin
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the plugin ran");
+    assert_eq!(model, json!("us.anthropic.claude-haiku-5-5"));
+    assert_eq!(session, json!("session-123"));
+    let seen = bedrock_seen_for(MARKER);
+    assert_eq!(seen.len(), 1);
+    assert!(
+        !seen[0]
+            .keys
+            .iter()
+            .any(|key| key == "model" || key == "stream"),
+        "{:?}",
+        seen[0].keys
+    );
+    assert!(seen[0].signature_valid, "signed after the body was trimmed");
+}
+
+#[tokio::test]
+async fn bedrock_audit_file_counts_every_forwarded_request_whatever_the_log_level() {
+    bedrock_fake();
+    let path =
+        std::env::temp_dir().join(format!("relay-bedrock-audit-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    // SAFETY: only this test reads this variable, and it is set before the requests are made.
+    unsafe { std::env::set_var("NEMO_RELAY_BEDROCK_AUDIT_FILE", &path) };
+    for marker in ["audit-one", "audit-two"] {
+        let mut request = bedrock_request("/model/us.anthropic.claude-haiku-5-5/invoke", marker);
+        request
+            .headers_mut()
+            .insert("x-claude-code-session-id", "session-audit".parse().unwrap());
+        let response = router(test_config()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    let ours: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["session"] == json!("session-audit"))
+        .collect();
+    assert_eq!(ours.len(), 2, "{text}");
+    assert_eq!(ours[0]["model"], json!("us.anthropic.claude-haiku-5-5"));
+    assert_eq!(ours[0]["operation"], json!("invoke"));
+    assert_eq!(ours[0]["event"], json!("bedrock_request"));
+    assert!(ours[0]["body_sha256"].as_str().unwrap().len() == 16);
+}
+
+#[tokio::test]
+async fn bedrock_policy_denial_is_a_400_the_client_does_not_retry_and_messages_keeps_403() {
+    bedrock_fake();
+    const INTERCEPT_NAME: &str = "cli-test-bedrock-denial-status";
+    const DENY: &str = "bedrock-denial-status-marker";
+    let _ = deregister_llm_execution_intercept(INTERCEPT_NAME);
+    let _cleanup = LlmExecutionInterceptCleanup(INTERCEPT_NAME);
+    register_llm_execution_intercept(
+        INTERCEPT_NAME,
+        1,
+        Arc::new(move |_name, request, _context, next| {
+            Box::pin(async move {
+                if request.content["messages"][0]["content"].as_str() == Some(DENY) {
+                    return Err(nemo_relay::error::FlowError::GuardrailRejected(
+                        "rule no_secrets: the model call names a protected model".into(),
+                    ));
+                }
+                next(request).await
+            })
+        }),
+    )
+    .unwrap();
+    let audit_path = bedrock_audit_path().clone();
+    let mut denied_request = bedrock_request("/model/us.anthropic.claude-haiku-5-5/invoke", DENY);
+    denied_request.headers_mut().insert(
+        "x-claude-code-session-id",
+        "session-denied".parse().unwrap(),
+    );
+    let response = router(test_config()).oneshot(denied_request).await.unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "Claude Code retries a 403 as an auth failure"
+    );
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("rule no_secrets"),
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["reason"],
+        json!("rule no_secrets: the model call names a protected model")
+    );
+    assert!(bedrock_seen_for(DENY).is_empty());
+    let audit = std::fs::read_to_string(&audit_path).unwrap_or_default();
+    let denied_lines: Vec<Value> = audit
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["session"] == json!("session-denied"))
+        .collect();
+    assert_eq!(denied_lines.len(), 1, "{audit}");
+    assert_eq!(denied_lines[0]["event"], json!("bedrock_denied"));
+
+    // The streaming operation answers the same way (it has its own gate hook).
+    const STREAM_NAME: &str = "cli-test-bedrock-denial-status-stream";
+    let _ = deregister_llm_stream_execution_intercept(STREAM_NAME);
+    let _stream_cleanup = LlmStreamExecutionInterceptCleanup(STREAM_NAME);
+    register_llm_stream_execution_intercept(
+        STREAM_NAME,
+        1,
+        Arc::new(move |_name, request, _context, next| {
+            Box::pin(async move {
+                if request.content["messages"][0]["content"].as_str() == Some(DENY) {
+                    return Err(nemo_relay::error::FlowError::GuardrailRejected(
+                        "rule no_secrets: the model call names a protected model".into(),
+                    ));
+                }
+                next(request).await
+            })
+        }),
+    )
+    .unwrap();
+    let streamed = router(test_config())
+        .oneshot(bedrock_request(
+            "/model/us.anthropic.claude-haiku-5-5/invoke-with-response-stream",
+            DENY,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(streamed.status(), StatusCode::BAD_REQUEST);
+    assert!(bedrock_seen_for(DENY).is_empty());
+
+    // Another route keeps its 403.
+    let messages = router(test_config())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model": "claude-test", "max_tokens": 8, "messages": [{"role": "user", "content": DENY}]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(messages.status(), StatusCode::FORBIDDEN);
+}
+
+async fn scopes_seen_by_a_plugin(
+    marker: &'static str,
+    name: &'static str,
+    config: crate::configuration::GatewayConfig,
+    metadata_header: Option<&str>,
+) -> Vec<Value> {
+    bedrock_fake();
+    let _ = deregister_llm_execution_intercept(name);
+    let _cleanup = LlmExecutionInterceptCleanup(name);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let record = seen.clone();
+    register_llm_execution_intercept(
+        name,
+        1,
+        Arc::new(move |_name, request, _context, next| {
+            let record = record.clone();
+            Box::pin(async move {
+                if request.content["messages"][0]["content"].as_str() == Some(marker) {
+                    if let Some(snapshot) = nemo_relay::api::runtime::current_scope_stack_snapshot()
+                        .ok()
+                        .flatten()
+                    {
+                        let mut guard = record.lock().unwrap();
+                        for entry in snapshot.scopes {
+                            guard.push(json!({
+                                "type": format!("{:?}", entry.scope_type),
+                                "name": entry.name,
+                                "metadata": entry.metadata,
+                            }));
+                        }
+                    }
+                }
+                next(request).await
+            })
+        }),
+    )
+    .unwrap();
+    let mut request = bedrock_request("/model/us.anthropic.claude-haiku-5-5/invoke", marker);
+    let headers = request.headers_mut();
+    headers.insert(
+        "user-agent",
+        "claude-cli/2.1.299 (external, sdk-cli)".parse().unwrap(),
+    );
+    headers.insert(
+        "x-claude-code-session-id",
+        "session-scope-meta".parse().unwrap(),
+    );
+    if let Some(value) = metadata_header {
+        headers.insert("x-nemo-relay-session-metadata", value.parse().unwrap());
+    }
+    let response = router(config).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let scopes = seen.lock().unwrap().clone();
+    scopes
+}
+
+fn innermost_with(scopes: &[Value], key: &str) -> Option<Value> {
+    scopes
+        .iter()
+        .rev()
+        .find(|scope| scope["metadata"].get(key).is_some())
+        .map(|scope| scope["metadata"][key].clone())
+}
+
+#[tokio::test]
+async fn bedrock_plugins_see_run_and_session_ids_in_scope_metadata_from_the_header() {
+    let scopes = scopes_seen_by_a_plugin(
+        "bedrock-scope-meta-header",
+        "cli-test-bedrock-scope-meta-header",
+        test_config(),
+        Some(r#"{"run_id":"run-42","agent_name":"agent-1"}"#),
+    )
+    .await;
+    assert_eq!(
+        innermost_with(&scopes, "run_id"),
+        Some(json!("run-42")),
+        "{scopes:?}"
+    );
+    assert_eq!(
+        innermost_with(&scopes, "agent_name"),
+        Some(json!("agent-1"))
+    );
+    // The gateway sets session_id itself from X-Claude-Code-Session-Id.
+    assert_eq!(
+        innermost_with(&scopes, "session_id"),
+        Some(json!("session-scope-meta"))
+    );
+}
+
+#[tokio::test]
+async fn bedrock_plugins_see_run_and_session_ids_in_scope_metadata_from_the_gateway_config() {
+    let mut config = test_config();
+    config.metadata = Some(json!({"run_id": "run-from-config", "agent_digest": "sha256:abc"}));
+    let scopes = scopes_seen_by_a_plugin(
+        "bedrock-scope-meta-config",
+        "cli-test-bedrock-scope-meta-config",
+        config,
+        None,
+    )
+    .await;
+    assert_eq!(
+        innermost_with(&scopes, "run_id"),
+        Some(json!("run-from-config")),
+        "{scopes:?}"
+    );
+    assert_eq!(
+        innermost_with(&scopes, "agent_digest"),
+        Some(json!("sha256:abc"))
+    );
+}

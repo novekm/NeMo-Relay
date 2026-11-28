@@ -648,6 +648,7 @@ async fn run_managed_buffered(
     operational: OperationalContext,
 ) -> Result<Response<Body>, CliError> {
     let upstream_failures = Arc::new(CapturedUpstreamFailures::default());
+    let buffered_route = prepared.provider;
     let func = build_buffered_func(
         state.clone(),
         &prepared,
@@ -715,7 +716,10 @@ async fn run_managed_buffered(
                 return selected_upstream_failure(failure);
             }
             operational::upstream_failed(&operational, "runtime");
-            Err(translate_runtime_error(error))
+            if matches!(error, FlowError::GuardrailRejected(_)) {
+                audit_bedrock_denial(&prepared);
+            }
+            Err(translate_runtime_error(error, buffered_route))
         }
     }
 }
@@ -933,13 +937,20 @@ async fn run_managed_streaming(
                 return selected_upstream_failure(failure);
             }
             operational::upstream_failed(&operational, "runtime");
-            return Err(translate_runtime_error(error));
+            if matches!(error, FlowError::GuardrailRejected(_)) {
+                audit_bedrock_denial(&prepared);
+            }
+            return Err(translate_runtime_error(error, provider_route));
         }
     };
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream"),
+        HeaderValue::from_static(if provider_route == ProviderRoute::BedrockInvokeStream {
+            "application/vnd.amazon.eventstream"
+        } else {
+            "text/event-stream"
+        }),
     );
     let guard = GatewayCallGuard::new(
         state.sessions.clone(),
@@ -1022,6 +1033,7 @@ fn build_streaming_func(
     let url = prepared.upstream_url.clone();
     let body_bytes = prepared.body_bytes.clone();
     let headers = prepared.headers.clone();
+    let bedrock_stream = prepared.provider == ProviderRoute::BedrockInvokeStream;
     let forwarding =
         ProviderForwarding::new(prepared.provider, prepared.authorization, &state.config);
     Arc::new(move |request| {
@@ -1105,7 +1117,11 @@ fn build_streaming_func(
                     }),
                 );
             }
-            let json_stream = sse_json_stream(response, operational);
+            let json_stream = if bedrock_stream {
+                eventstream_json_stream(response, operational)
+            } else {
+                sse_json_stream(response, operational)
+            };
             Ok(json_stream)
         })
     })
@@ -1241,6 +1257,68 @@ fn sse_json_stream_with_thresholds(
     LlmJsonStream::new(stream)
 }
 
+// Decodes a Bedrock `invoke-with-response-stream` reply (AWS event-stream frames, each `chunk`
+// carrying one Anthropic stream event) into the same parsed-event stream the SSE path produces.
+// A service exception frame, a bad checksum or a truncated frame ends the stream with an error.
+fn eventstream_json_stream(
+    response: reqwest::Response,
+    operational: OperationalContext,
+) -> LlmJsonStream {
+    use crate::aws_bedrock::eventstream::Decoder;
+    let mut decoder = Decoder::default();
+    let mut bytes = response.bytes_stream();
+    let stream = stream! {
+        let mut first_event = true;
+        while let Some(chunk) = bytes.next().await {
+            let buffer = match chunk {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    operational::upstream_stream_read_failed(&operational);
+                    yield Err(FlowError::Internal(error.to_string()));
+                    return;
+                }
+            };
+            decoder.push(&buffer);
+            loop {
+                let frame = match decoder.next_frame() {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => {
+                        operational::upstream_stream_read_failed(&operational);
+                        yield Err(FlowError::Internal(error.to_string()));
+                        return;
+                    }
+                };
+                match frame.event_json() {
+                    Ok(Some(event)) => match serde_json::from_slice::<Value>(&event) {
+                        Ok(event) => {
+                            if first_event {
+                                operational::upstream_first_event(&operational);
+                                first_event = false;
+                            }
+                            yield Ok(event);
+                        }
+                        Err(_) => {
+                            operational::upstream_stream_read_failed(&operational);
+                            yield Err(FlowError::Internal("Bedrock chunk is not an event".into()));
+                            return;
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        operational::upstream_stream_read_failed(&operational);
+                        yield Err(FlowError::Internal(error.to_string()));
+                        return;
+                    }
+                }
+            }
+        }
+        diag::success(Operation::Upstream, SuccessCode::CliUpstreamBodyCompleted);
+        operational::upstream_completed(&operational, true);
+    };
+    LlmJsonStream::new(stream)
+}
+
 // Re-encodes a runtime JSON stream as `text/event-stream` frames for the downstream client. Event
 // names are reconstructed from the JSON `type` field where providers populate it (Anthropic
 // Messages, OpenAI Responses); OpenAI Chat omits the `event:` line and appends the original
@@ -1255,7 +1333,11 @@ fn client_sse_body(
         while let Some(item) = guard.json_stream.as_mut().expect("gateway stream installed").next().await {
             match item {
                 Ok(event_json) => {
-                    yield Ok::<Bytes, CliError>(encode_sse_frame(&event_json, route));
+                    yield Ok::<Bytes, CliError>(if route == ProviderRoute::BedrockInvokeStream {
+                        Bytes::from(crate::aws_bedrock::eventstream::chunk_frame(&event_json.to_string()))
+                    } else {
+                        encode_sse_frame(&event_json, route)
+                    });
                 }
                 Err(error) => {
                     guard.finish().await;
@@ -1395,6 +1477,28 @@ fn encode_sse_frame(event_json: &Value, route: ProviderRoute) -> Bytes {
     Bytes::from(frame)
 }
 
+fn bedrock_model_from_url(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| routes::bedrock_model_id(url.path()))
+        .unwrap_or_default()
+}
+
+// Bedrock rejects `model` and `stream` in the body (the model is in the path, streaming in the
+// operation), but the plugins see the model as `content.model`. Remove both from the body that is
+// signed and sent, leaving every other byte of the plugins' request as it is.
+fn bedrock_body_without_model_and_stream(
+    mut effective: EffectiveUpstreamRequest,
+) -> EffectiveUpstreamRequest {
+    if let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(&effective.body_bytes)
+        && (object.remove("model").is_some() | object.remove("stream").is_some())
+        && let Ok(bytes) = serde_json::to_vec(&Value::Object(object))
+    {
+        effective.body_bytes = bytes.into();
+    }
+    effective
+}
+
 // Forwards the buffered request to the upstream provider with only the safe request headers. This
 // is shared by the buffered and streaming managed funcs so header filtering stays consistent.
 // Source authentication is normalized at ingress, before interceptors can select a target.
@@ -1430,6 +1534,11 @@ async fn forward_upstream_request(
         forwarding.source_route,
         source_body,
     );
+    let effective = if effective.target_route.is_bedrock() {
+        bedrock_body_without_model_and_stream(effective)
+    } else {
+        effective
+    };
     let allow_configured_auth = matches!(
         effective.credential_policy,
         TargetCredentialPolicy::SourceOrEnvironment
@@ -1451,13 +1560,53 @@ async fn forward_upstream_request(
             upstream = upstream.header(name, value);
         }
     }
-    let upstream = inject_provider_auth(
-        upstream,
-        effective.target_route,
-        allow_configured_auth,
-        &forwarding.config,
-    )
-    .await?;
+    let upstream = if effective.target_route.is_bedrock() {
+        // One record per forwarded Bedrock request: the count of these for a run is the count of
+        // model requests Relay sent.
+        crate::aws_bedrock::audit_request(
+            "bedrock_request",
+            &bedrock_model_from_url(&effective.url),
+            if streaming {
+                "invoke-with-response-stream"
+            } else {
+                "invoke"
+            },
+            effective
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|value| value.to_str().ok()),
+            &effective.body_bytes,
+        );
+        log::info!(
+            target: "nemo_relay.gateway",
+            event = "bedrock_request",
+            operation = if streaming { "invoke-with-response-stream" } else { "invoke" },
+            model = bedrock_model_from_url(&effective.url).as_str();
+            "Forwarding a Bedrock model request"
+        );
+        // Bedrock authenticates with SigV4 over the exact request that is sent, so it is signed here,
+        // after every plugin and interceptor has produced the final body. No credential the client
+        // sent is used, and a request that cannot be signed is not sent.
+        crate::aws_bedrock::sign_request(
+            upstream,
+            method.as_str(),
+            &effective.url,
+            &effective.body_bytes,
+        )
+        .await
+        .map_err(|why| {
+            CliError::Unauthorized(format!("Bedrock request could not be signed: {why}"))
+        })?
+        .build()?
+    } else {
+        inject_provider_auth(
+            upstream,
+            effective.target_route,
+            allow_configured_auth,
+            &forwarding.config,
+        )
+        .await?
+    };
     if let Some(operational) = operational {
         operational::upstream_started(operational, streaming);
         let request = http.execute(upstream);
@@ -1837,8 +1986,33 @@ impl Drop for UpstreamStreamGuard {
 // Translates a runtime [`FlowError`] from managed execution into a gateway HTTP error. Provider
 // callbacks surface transport and HTTP failures as typed upstream failures so no shared
 // per-request error side channel is required.
-fn translate_runtime_error(error: FlowError) -> CliError {
+/// Record a denied Bedrock request in the audit file, so identical and different requests can be told apart.
+fn audit_bedrock_denial(prepared: &PreparedGatewayRequest) {
+    if prepared.provider.is_bedrock() {
+        crate::aws_bedrock::audit_request(
+            "bedrock_denied",
+            &bedrock_model_from_url(&prepared.upstream_url),
+            if prepared.streaming {
+                "invoke-with-response-stream"
+            } else {
+                "invoke"
+            },
+            prepared
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|value| value.to_str().ok()),
+            &prepared.body_bytes,
+        );
+    }
+}
+
+fn translate_runtime_error(error: FlowError, route: ProviderRoute) -> CliError {
     match error {
+        // Claude Code's Bedrock client retries a 403 as an authentication failure, so a denial on
+        // the Bedrock routes is a 400 that ends the request at the first attempt.
+        FlowError::GuardrailRejected(reason) if route.is_bedrock() => {
+            CliError::PolicyRefusal(reason)
+        }
         FlowError::GuardrailRejected(reason) => CliError::GuardrailRejected(reason),
         FlowError::Upstream(failure) => CliError::ProviderFailure(failure),
         other => CliError::InvalidPayload(other.to_string()),

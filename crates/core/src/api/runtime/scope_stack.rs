@@ -1288,6 +1288,8 @@ pub fn scope_stack_snapshot(stack: &ScopeStackHandle) -> Result<ScopeStackSnapsh
             .map(|scope| ScopeStackEntry {
                 scope_id: scope.uuid,
                 scope_type: scope.scope_type,
+                name: scope.name.clone(),
+                metadata: scope.metadata.clone(),
             })
             .collect(),
     })

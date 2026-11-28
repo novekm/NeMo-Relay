@@ -4,6 +4,7 @@
 //! Internal application library for the `nemo-relay` executable.
 
 mod agents;
+mod aws_bedrock;
 mod banner;
 mod bootstrap;
 mod commands;

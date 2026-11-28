@@ -1433,6 +1433,8 @@ impl PluginRuntime {
                         Ok(ScopeStackEntry {
                             scope_id,
                             scope_type: snapshot_scope_type_from_proto(scope.scope_type),
+                            name: String::new(),
+                            metadata: None,
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;

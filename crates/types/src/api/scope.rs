@@ -75,6 +75,15 @@ pub struct ScopeStackEntry {
     pub scope_id: uuid::Uuid,
     /// Canonical semantic category; future encoded categories become Unknown.
     pub scope_type: ScopeType,
+    /// Name the host gave the scope when it pushed it. Empty when the host
+    /// that produced this value did not send one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Metadata the host attached when it pushed the scope, for example the
+    /// run id and agent identity a policy plugin reads. `None` when the scope
+    /// has none or the producing host did not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
 }
 
 /// Owned root-to-top values from one coherent read of a visible scope stack.

@@ -44,6 +44,8 @@ fn scope_stack_snapshot_types_round_trip_and_future_category_is_unknown() {
         let entry = ScopeStackEntry {
             scope_id: uuid::Uuid::parse_str("019a0000-0000-7000-8000-000000000001").unwrap(),
             scope_type: category,
+            name: "agent-1".to_string(),
+            metadata: Some(serde_json::json!({"run_id": "r1"})),
         };
         let encoded = serde_json::to_value(&entry).unwrap();
         assert_eq!(encoded["scope_type"], category.as_str());
@@ -63,6 +65,14 @@ fn scope_stack_snapshot_types_round_trip_and_future_category_is_unknown() {
         serde_json::from_str::<ScopeStackEntry>(r#"{"scope_id":"invalid","scope_type":"agent"}"#)
             .is_err()
     );
+}
+
+#[test]
+fn scope_stack_entry_from_an_older_host_has_no_name_or_metadata() {
+    let old = serde_json::json!({"scope_id":"019a0000-0000-7000-8000-000000000001", "scope_type":"agent"});
+    let entry = serde_json::from_value::<ScopeStackEntry>(old).unwrap();
+    assert_eq!(entry.name, "");
+    assert_eq!(entry.metadata, None);
 }
 
 #[test]

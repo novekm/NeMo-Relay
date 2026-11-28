@@ -21,6 +21,10 @@ pub(super) enum ProviderRoute {
     AnthropicMessages,
     AnthropicCountTokens,
     AnthropicModels,
+    /// Amazon Bedrock `InvokeModel` for an Anthropic model: Messages body, model id in the path.
+    BedrockInvoke,
+    /// Bedrock `InvokeModelWithResponseStream`: the reply is AWS event-stream framing.
+    BedrockInvokeStream,
 }
 
 #[derive(Clone)]
@@ -53,7 +57,53 @@ impl ProviderForwarding {
     }
 }
 
+/// The model id in a Bedrock path (`/model/<id>/invoke...`, with or without the `/v1` that a
+/// capability prefix leaves), percent-decoded.
+pub(super) fn bedrock_model_id(path: &str) -> Option<String> {
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    let rest = path.strip_prefix("/model/")?;
+    let (model, _) = rest.rsplit_once('/')?;
+    let bytes = model.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && let Some(hex) = model.get(at + 1..at + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out)
+        .ok()
+        .filter(|model| !model.is_empty())
+}
+
+/// `/model/<id>/invoke` and `/model/<id>/invoke-with-response-stream`: the Bedrock runtime paths.
+fn bedrock_route(path: &str) -> Option<ProviderRoute> {
+    // A request that came in under a capability prefix is rewritten to `/v1/<provider path>`.
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    let rest = path.strip_prefix("/model/")?;
+    let (model, operation) = rest.rsplit_once('/')?;
+    if model.is_empty() || model.contains('/') {
+        return None;
+    }
+    match operation {
+        "invoke" => Some(ProviderRoute::BedrockInvoke),
+        "invoke-with-response-stream" => Some(ProviderRoute::BedrockInvokeStream),
+        _ => None,
+    }
+}
+
 impl ProviderRoute {
+    pub(super) const fn is_bedrock(self) -> bool {
+        matches!(self, Self::BedrockInvoke | Self::BedrockInvokeStream)
+    }
+
     pub(super) fn is_anthropic(self) -> bool {
         matches!(
             self,
@@ -110,7 +160,7 @@ impl ProviderRoute {
             "/v1/models" => Some(Self::OpenAiModels),
             "/v1/messages" => Some(Self::AnthropicMessages),
             "/v1/messages/count_tokens" => Some(Self::AnthropicCountTokens),
-            _ => None,
+            path => bedrock_route(path),
         }
     }
 
@@ -151,7 +201,9 @@ impl ProviderRoute {
         match self {
             Self::OpenAiResponses => Some(ProviderSurface::OpenAIResponses),
             Self::OpenAiChatCompletions => Some(ProviderSurface::OpenAIChat),
-            Self::AnthropicMessages => Some(ProviderSurface::AnthropicMessages),
+            Self::AnthropicMessages | Self::BedrockInvoke | Self::BedrockInvokeStream => {
+                Some(ProviderSurface::AnthropicMessages)
+            }
             Self::AnthropicCountTokens
             | Self::AnthropicModels
             | Self::OpenAiResponsesCompact
@@ -181,7 +233,12 @@ impl ProviderRoute {
         config: &crate::configuration::GatewayConfig,
         path_and_query: &str,
     ) -> String {
+        if self.is_bedrock() {
+            let path_and_query = path_and_query.strip_prefix("/v1").unwrap_or(path_and_query);
+            return format!("{}{path_and_query}", crate::aws_bedrock::runtime_base_url());
+        }
         let base = match self {
+            Self::BedrockInvoke | Self::BedrockInvokeStream => unreachable!("handled above"),
             Self::OpenAiResponses
             | Self::OpenAiChatCompletions
             | Self::OpenAiResponsesCompact
@@ -251,7 +308,9 @@ impl ProviderRoute {
             Self::OpenAiMemoriesSummarize => GatewayRouteKind::OpenAiMemoriesSummarize,
             Self::OpenAiStandaloneSearch => GatewayRouteKind::OpenAiStandaloneSearch,
             Self::OpenAiModels => GatewayRouteKind::OpenAiModels,
-            Self::AnthropicMessages => GatewayRouteKind::AnthropicMessages,
+            Self::AnthropicMessages | Self::BedrockInvoke | Self::BedrockInvokeStream => {
+                GatewayRouteKind::AnthropicMessages
+            }
             Self::AnthropicCountTokens => GatewayRouteKind::AnthropicCountTokens,
             Self::AnthropicModels => GatewayRouteKind::AnthropicModels,
         }
@@ -279,6 +338,7 @@ fn configured_auth_header<'a>(
         ProviderRoute::AnthropicMessages
         | ProviderRoute::AnthropicCountTokens
         | ProviderRoute::AnthropicModels => anthropic_auth_header,
+        ProviderRoute::BedrockInvoke | ProviderRoute::BedrockInvokeStream => None,
     }
 }
 
