@@ -1225,7 +1225,13 @@ impl PyLlmNextFn {
         let context = isolated_python_continuation_context(py, &self.context)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let result = context
-                .invoke(move || next(request.inner))
+                .invoke(move || async move {
+                    let result = next(request.inner).await?;
+                    // Exposing a plain dict to arbitrary execution middleware
+                    // permits copies that no native payload holder owns.
+                    nemo_relay::api::runtime::subscriber_dispatcher::mark_unaccounted_publication_transfer();
+                    Ok(result)
+                })
                 .await
                 .map_err(flow_error_to_py_err)?;
             Python::attach(|py| json_to_py(py, &result))
@@ -1374,6 +1380,55 @@ pub fn wrap_py_tool_exec_intercept_fn(
     )
 }
 
+async fn call_py_llm_execution_intercept(
+    py_fn: Arc<Py<PyAny>>,
+    task_locals: Option<TaskLocals>,
+    name: String,
+    request: LlmRequest,
+    context: LlmExecutionContext,
+    next: LlmExecutionNextFn,
+) -> FlowResult<Py<PyAny>> {
+    resolve_py_object_or_future(Python::attach(|py| {
+        let (invocation_context, task_locals) =
+            copy_middleware_invocation(py, task_locals)
+                .map_err(|error| FlowError::Internal(error.to_string()))?;
+        let py_req = PyLLMRequest { inner: request };
+        let py_context = PyLlmExecutionContext { inner: context };
+        let py_next = PyLlmNextFn {
+            inner: next,
+            context: MiddlewareContinuationContext::capture(),
+        };
+        let py_req = py_req
+            .into_pyobject(py)
+            .map_err(|e| FlowError::Internal(e.to_string()))?
+            .into_any();
+        let py_next = py_next
+            .into_pyobject(py)
+            .map_err(|e| FlowError::Internal(e.to_string()))?
+            .into_any();
+        let callback =
+            loop_affine_callback(py, py_fn.bind(py), task_locals.as_ref(), false)
+                .map_err(|error| FlowError::Internal(error.to_string()))?;
+        let result = match invocation_context.as_ref() {
+            Some(context) => context.call_method1(
+                "run",
+                (callback.bind(py), &name, py_req, py_context, py_next),
+            ),
+            None => callback
+                .bind(py)
+                .call1((&name, py_req, py_context, py_next)),
+        }
+        .map_err(python_callback_error)?;
+        split_py_object_or_future_with_locals(
+            py,
+            result.unbind(),
+            task_locals.as_ref(),
+            invocation_context.as_ref(),
+        )
+    }))
+    .await
+}
+
 /// Wrap a Python callable `(name, request, context, next) -> dict` for LLM execution intercepts.
 pub fn wrap_py_llm_exec_intercept_fn(py_fn: Py<PyAny>) -> LlmExecutionFn {
     let py_fn = Arc::new(py_fn);
@@ -1387,45 +1442,9 @@ pub fn wrap_py_llm_exec_intercept_fn(py_fn: Py<PyAny>) -> LlmExecutionFn {
             let name = name.to_string();
             let task_locals = task_locals_with_running_loop(task_locals.as_ref());
             Box::pin(async move {
-                let result = resolve_py_object_or_future(Python::attach(|py| {
-                    let (invocation_context, task_locals) =
-                        copy_middleware_invocation(py, task_locals)
-                            .map_err(|error| FlowError::Internal(error.to_string()))?;
-                    let py_req = PyLLMRequest { inner: request };
-                    let py_context = PyLlmExecutionContext { inner: context };
-                    let py_next = PyLlmNextFn {
-                        inner: next,
-                        context: MiddlewareContinuationContext::capture(),
-                    };
-                    let py_req = py_req
-                        .into_pyobject(py)
-                        .map_err(|e| FlowError::Internal(e.to_string()))?
-                        .into_any();
-                    let py_next = py_next
-                        .into_pyobject(py)
-                        .map_err(|e| FlowError::Internal(e.to_string()))?
-                        .into_any();
-                    let callback =
-                        loop_affine_callback(py, py_fn.bind(py), task_locals.as_ref(), false)
-                            .map_err(|error| FlowError::Internal(error.to_string()))?;
-                    let result = match invocation_context.as_ref() {
-                        Some(context) => context.call_method1(
-                            "run",
-                            (callback.bind(py), &name, py_req, py_context, py_next),
-                        ),
-                        None => callback
-                            .bind(py)
-                            .call1((&name, py_req, py_context, py_next)),
-                    }
-                    .map_err(python_callback_error)?;
-                    split_py_object_or_future_with_locals(
-                        py,
-                        result.unbind(),
-                        task_locals.as_ref(),
-                        invocation_context.as_ref(),
-                    )
-                }))
-                .await?;
+                let result = call_py_llm_execution_intercept(
+                    py_fn, task_locals, name, request, context, next,
+                ).await?;
                 Python::attach(|py| {
                     py_to_json(result.bind(py))
                         .map_err(|e: PyErr| FlowError::Internal(e.to_string()))
@@ -1433,6 +1452,32 @@ pub fn wrap_py_llm_exec_intercept_fn(py_fn: Py<PyAny>) -> LlmExecutionFn {
             })
         },
     )
+}
+
+/// The source-owned H callback returns an actual native payload holder. It
+/// cannot substitute a plain result, another graph, a registration name or flag.
+pub(crate) fn wrap_py_owned_llm_exec_intercept_fn(
+    py_fn: Py<PyAny>,
+    observer: nemo_relay::api::runtime::subscriber_dispatcher::PublicationCustody,
+) -> nemo_relay::api::runtime::subscriber_dispatcher::OwnedLlmExecutionFn {
+    let py_fn = Arc::new(py_fn);
+    let task_locals = capture_python_task_locals();
+    Arc::new(move |name, request, context, next| {
+        let py_fn = py_fn.clone();
+        let name = name.to_owned();
+        let task_locals = task_locals_with_running_loop(task_locals.as_ref());
+        let observer = observer.clone();
+        Box::pin(async move {
+            let result = call_py_llm_execution_intercept(
+                py_fn, task_locals, name, request, context, next,
+            ).await?;
+            Python::attach(|py| {
+                let holder = result.bind(py).extract::<PyRef<'_, crate::py_api::PyOwnedLlmResponse>>()
+                    .map_err(|_| FlowError::InvalidArgument("owned execution callback did not return its actual response holder".into()))?;
+                holder.to_core(py, &observer)
+            })
+        })
+    })
 }
 
 /// Wrap a Python callable `(name, request, context, next) -> AsyncIterator[Any]` for LLM

@@ -1022,6 +1022,11 @@ async fn build_llm_end_payload(
     entries: &[crate::api::registry::Guardrail<crate::api::runtime::LlmSanitizeResponseFn>],
     behavior: LlmCallEndBehavior,
 ) -> LlmEndPayload {
+    if response_codec.is_some() || !entries.is_empty() {
+        // Codecs and guardrails may retain ordinary response/annotation copies.
+        // Queue retirement cannot certify those opaque copies were disposed.
+        crate::api::runtime::subscriber_dispatcher::mark_unaccounted_publication_transfer();
+    }
     let response_was_null_without_fallback = response.is_null() && fallback_data.is_none();
     let response = if response.is_null() {
         fallback_data.unwrap_or(response)

@@ -16,6 +16,207 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[derive(Default)]
+struct PublicationCustodyState {
+    process_id: u32,
+    roots: AtomicUsize,
+    sealed: AtomicBool,
+    unknown_transfer: AtomicBool,
+    changed: tokio::sync::Notify,
+    owned_execution_callbacks: std::sync::Mutex<Vec<std::sync::Weak<
+        <crate::api::runtime::LlmExecutionFn as std::ops::Deref>::Target,
+    >>>,
+}
+
+#[doc(hidden)]
+pub struct PublicationRetention(Arc<PublicationCustodyState>);
+
+impl PublicationRetention {
+    fn new(state: Arc<PublicationCustodyState>) -> Self {
+        state.roots.fetch_add(1, Ordering::AcqRel);
+        Self(state)
+    }
+}
+
+impl Drop for PublicationRetention {
+    fn drop(&mut self) {
+        self.0.roots.fetch_sub(1, Ordering::AcqRel);
+        self.0.changed.notify_waiters();
+    }
+}
+
+// An interrupted source-owned callback cannot leave a clean transfer result.
+// This is driven only by the actual future/result path, never a caller receipt.
+struct OwnedExecutionCall {
+    retained: PublicationRetention,
+    completed: bool,
+}
+
+impl Drop for OwnedExecutionCall {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.retained.0.unknown_transfer.store(true, Ordering::Release);
+            self.retained.0.changed.notify_waiters();
+        }
+    }
+}
+
+/// Observation of one actual publication ownership graph, never an admission
+/// or a whole-response disposal grant. The distinct emitter owns its root.
+///
+/// Opaque subscriber/codec transfers remain unknown. Neither successful calls,
+/// global flush nor cancellation can clear that unknown state.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PublicationCustody(Arc<PublicationCustodyState>);
+
+impl PublicationCustody {
+    /// Check the actual current graph, never a serialized/name association.
+    pub fn require_current(&self) -> Result<()> {
+        if self.0.process_id != std::process::id()
+            || self.0.sealed.load(Ordering::Acquire)
+            || !native::current_custody_is(&self.0)
+        {
+            return Err(FlowError::InvalidArgument("publication transfer differs from its current producer graph".into()));
+        }
+        Ok(())
+    }
+
+    /// Retain an actual foreign payload holder. The holder must own the bytes
+    /// or object, not merely an owner label or completion assertion.
+    pub fn retain_payload(&self) -> Result<PublicationRetention> {
+        self.require_current()?;
+        Ok(PublicationRetention::new(self.0.clone()))
+    }
+
+    /// Foreign response conversion must name this exact actual graph.
+    pub fn require_same(&self, other: &Self) -> Result<()> {
+        self.require_current()?;
+        if !Arc::ptr_eq(&self.0, &other.0) {
+            return Err(FlowError::InvalidArgument("publication response belongs to another graph".into()));
+        }
+        Ok(())
+    }
+    /// Seal the producer side. Existing emitter/context/message roots must
+    /// still actually drop before retirement can complete.
+    pub fn seal(&self) {
+        self.0.sealed.store(true, Ordering::Release);
+        self.0.changed.notify_waiters();
+    }
+
+    /// Wait only for this graph's actual roots. This never flushes unrelated
+    /// work or treats unknown callback copies as released. Cancellation of a
+    /// waiter changes no ownership counter or producer state.
+    pub async fn wait_retired(&self) -> Result<()> {
+        if self.0.process_id != std::process::id() {
+            return Err(FlowError::Internal("publication custody belongs to another process".into()));
+        }
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.0.sealed.load(Ordering::Acquire)
+                && self.0.roots.load(Ordering::Acquire) == 0
+            {
+                if self.0.unknown_transfer.load(Ordering::Acquire) {
+                    return Err(FlowError::Internal(
+                        "publication custody contains unaccounted transfers".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            changed.await;
+        }
+    }
+}
+
+/// A source-owned execution callback returns an actual retained response,
+/// rather than claiming disposal through callback metadata or a boolean.
+#[doc(hidden)]
+pub struct OwnedLlmResponse {
+    data: crate::json::Json,
+    observer: PublicationCustody,
+    _retained: PublicationRetention,
+}
+
+impl OwnedLlmResponse {
+    pub fn new(observer: PublicationCustody, data: crate::json::Json) -> Result<Self> {
+        let retained = observer.retain_payload()?;
+        Ok(Self { data, observer, _retained: retained })
+    }
+}
+
+#[doc(hidden)]
+pub type OwnedLlmExecutionFn = Arc<dyn Fn(
+    &str, crate::api::llm::LlmRequest, crate::api::runtime::LlmExecutionContext,
+    crate::api::runtime::LlmExecutionNextFn,
+) -> Pin<Box<dyn Future<Output = Result<OwnedLlmResponse>> + Send>> + Send + Sync>;
+
+/// Bind a real typed payload transfer to this graph's exact callback object.
+/// The source-owned callback must retain all its own payload copies; arbitrary
+/// middleware stays opaque. This confers no provider/cache/native-ACK authority.
+#[doc(hidden)]
+pub fn owned_llm_execution(
+    observer: &PublicationCustody,
+    callable: OwnedLlmExecutionFn,
+) -> Result<crate::api::runtime::LlmExecutionFn> {
+    observer.require_current()?;
+    let owner = Arc::downgrade(&observer.0);
+    let wrapped: crate::api::runtime::LlmExecutionFn = Arc::new(move |name, request, context, next| {
+        let owner = owner.clone();
+        let callable = callable.clone();
+        let name = name.to_owned();
+        Box::pin(async move {
+            let observer = PublicationCustody(owner.upgrade().ok_or_else(|| {
+                FlowError::InvalidArgument("publication callback owner no longer exists".into())
+            })?);
+            let mut transfer = OwnedExecutionCall { retained: observer.retain_payload()?, completed: false };
+            let response = callable(&name, request, context, next).await?;
+            observer.require_same(&response.observer)?;
+            // Move the actual Rust payload to the managed execution path;
+            // queued End/context roots and C's output roots remain separate.
+            transfer.completed = true;
+            Ok(response.data)
+        })
+    });
+    observer.0.owned_execution_callbacks.lock().unwrap_or_else(|e| e.into_inner())
+        .push(Arc::downgrade(&wrapped));
+    Ok(wrapped)
+}
+
+/// Account only the exact typed callback created above. Ordinary global and
+/// scope-local callbacks can retain clones after returning and stay unknown.
+#[doc(hidden)]
+pub fn execution_callback_transfer(
+    callable: &crate::api::runtime::LlmExecutionFn,
+) -> Option<PublicationRetention> {
+    native::execution_callback_transfer(callable)
+}
+
+/// Keep opaque callback/codec transfers unknown on the actual current graph.
+/// No caller-provided receipt or boolean may clear this state.
+#[doc(hidden)]
+pub fn mark_unaccounted_publication_transfer() {
+    native::mark_unaccounted_publication_transfer();
+}
+
+pub use native::PublicationEmitter;
+
+/// Create separate observer and emitter identities. A retained observer owns
+/// no payload; every actual emitter/context/queued message retains its root.
+#[doc(hidden)]
+pub fn publication_custody() -> Result<(PublicationCustody, Arc<PublicationEmitter>)> {
+    native::publication_custody()
+}
+
+/// Foreign runtimes synchronize only a weak fallback; a stale thread-local
+/// slot must not keep another completed task's emitter alive indefinitely.
+#[doc(hidden)]
+pub fn sync_thread_publication_emitter(emitter: Option<&Arc<PublicationEmitter>>) -> Result<()> {
+    native::sync_thread_publication_emitter(emitter)
+}
 
 /// Binding-owned context captured when an event is emitted.
 ///
@@ -187,24 +388,128 @@ mod native {
     pub(super) struct PublicationLineage {
         outstanding: AtomicUsize,
         pending_terminal: bool,
+        custody: Option<Arc<PublicationCustodyState>>,
     }
 
-    pub(super) struct PublicationPermit(Arc<PublicationLineage>);
+    pub(super) struct PublicationPermit {
+        lineage: Arc<PublicationLineage>,
+        _retained: Option<PublicationRetention>,
+    }
 
     impl PublicationPermit {
         pub(super) fn new(lineage: Arc<PublicationLineage>) -> Self {
             lineage.outstanding.fetch_add(1, Ordering::AcqRel);
-            Self(lineage)
+            let retained = lineage.custody.as_ref().map(|state| PublicationRetention::new(state.clone()));
+            Self { lineage, _retained: retained }
         }
 
         fn lineage(&self) -> Arc<PublicationLineage> {
-            Arc::clone(&self.0)
+            Arc::clone(&self.lineage)
+        }
+    }
+
+    /// Actual producer token. Cloned foreign context references keep this same
+    /// token alive; observation handles never own or retire it.
+    pub struct PublicationEmitter {
+        lineage: Arc<PublicationLineage>,
+        _retained: PublicationRetention,
+    }
+
+    pub(super) fn publication_custody() -> Result<(PublicationCustody, Arc<PublicationEmitter>)> {
+        // A restored foreign binding or an executing callback buffer outranks
+        // the weak emitter fallback. Minting B here would charge its messages
+        // and opaque transfers to A (including a legacy, unowned buffer).
+        // Refuse before minting anything; never clear the installed A roots.
+        if ASYNC_PUBLICATION_BUFFER.try_with(|_| ()).is_ok()
+            || THREAD_PUBLICATION_BUFFER.with(|buffer| buffer.borrow().is_some())
+            || TASK_PUBLICATION_LINEAGE.try_with(|_| ()).is_ok()
+            || THREAD_PUBLICATION_LINEAGE.with(|lineage| lineage.borrow().is_some())
+            || THREAD_PUBLICATION_EMITTER.with(|emitter| {
+                emitter.borrow().as_ref().and_then(Weak::upgrade).is_some()
+            })
+        {
+            return Err(FlowError::InvalidArgument(
+                "publication custody conflicts with an installed native publication context".into(),
+            ));
+        }
+        let state = Arc::new(PublicationCustodyState {
+            process_id: std::process::id(),
+            ..Default::default()
+        });
+        let lineage = Arc::new(PublicationLineage {
+            custody: Some(state.clone()),
+            ..Default::default()
+        });
+        let emitter = Arc::new(PublicationEmitter {
+            lineage,
+            _retained: PublicationRetention::new(state.clone()),
+        });
+        Ok((PublicationCustody(state), emitter))
+    }
+
+    pub(super) fn sync_thread_publication_emitter(emitter: Option<&Arc<PublicationEmitter>>) -> Result<()> {
+        // Explicit foreign scope/thread bindings retain their own buffers
+        // until restored. Synchronizing a Python ContextVar must not retire
+        // those independently captured roots.
+        if let Some(emitter) = emitter {
+            let matches = |lineage: Option<&Arc<PublicationLineage>>| {
+                lineage.and_then(|lineage| lineage.custody.as_ref())
+                    .is_some_and(|state| Arc::ptr_eq(state, &emitter._retained.0))
+            };
+            let compatible = ASYNC_PUBLICATION_BUFFER.try_with(|buffer| matches(buffer.lineage.as_ref())).unwrap_or(true)
+                && THREAD_PUBLICATION_BUFFER.with(|slot| slot.borrow().as_ref().map_or(true, |buffer| matches(buffer.lineage.as_ref())))
+                && TASK_PUBLICATION_LINEAGE.try_with(|lineage| matches(Some(lineage))).unwrap_or(true)
+                && THREAD_PUBLICATION_LINEAGE.with(|slot| slot.borrow().as_ref().map_or(true, |lineage| matches(Some(lineage))));
+            if !compatible {
+                emitter._retained.0.unknown_transfer.store(true, Ordering::Release);
+                emitter._retained.0.changed.notify_waiters();
+                return Err(FlowError::InvalidArgument("publication emitter conflicts with an installed native publication context".into()));
+            }
+        }
+        THREAD_PUBLICATION_EMITTER.with(|slot| slot.replace(emitter.map(Arc::downgrade)));
+        Ok(())
+    }
+
+    pub(super) fn current_custody_is(state: &Arc<PublicationCustodyState>) -> bool {
+        current_publication_lineage().and_then(|lineage| lineage.custody.clone())
+            .is_some_and(|current| Arc::ptr_eq(&current, state))
+    }
+
+    pub(super) fn execution_callback_transfer(
+        callable: &crate::api::runtime::LlmExecutionFn,
+    ) -> Option<PublicationRetention> {
+        let state = current_publication_lineage()?.custody.clone()?;
+        let mut callbacks = state.owned_execution_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        callbacks.retain(|callback| callback.strong_count() != 0);
+        let owned = callbacks.iter().filter_map(Weak::upgrade).any(|callback| Arc::ptr_eq(&callback, callable));
+        drop(callbacks);
+        if !owned {
+            state.unknown_transfer.store(true, Ordering::Release);
+            state.changed.notify_waiters();
+        }
+        Some(PublicationRetention::new(state))
+    }
+
+    fn current_publication_emitter() -> Option<Arc<PublicationEmitter>> {
+        if let Ok(emitter) = ASYNC_PUBLICATION_BUFFER.try_with(|buffer| buffer.owned_emitter.clone()) {
+            return emitter;
+        }
+        if let Some(emitter) = THREAD_PUBLICATION_BUFFER.with(|slot| slot.borrow().as_ref().map(|buffer| buffer.owned_emitter.clone())) {
+            return emitter;
+        }
+        THREAD_PUBLICATION_EMITTER.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
+    }
+
+    pub(super) fn mark_unaccounted_publication_transfer() {
+        if let Some(state) = current_publication_lineage().and_then(|lineage| lineage.custody.clone()) {
+            state.unknown_transfer.store(true, Ordering::Release);
+            state.changed.notify_waiters();
         }
     }
 
     impl Drop for PublicationPermit {
         fn drop(&mut self) {
-            self.0.outstanding.fetch_sub(1, Ordering::AcqRel);
+            self.lineage.outstanding.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -217,13 +522,20 @@ mod native {
     pub struct PublicationBuffer {
         messages: Arc<Mutex<Option<Vec<DispatcherMessage>>>>,
         lineage: Option<Arc<PublicationLineage>>,
+        owned_emitter: Option<Arc<PublicationEmitter>>,
+        _retained: Option<Arc<PublicationRetention>>,
     }
 
     impl PublicationBuffer {
         fn new(messages: Option<Vec<DispatcherMessage>>) -> Self {
+            let lineage = current_publication_lineage();
+            let retained = lineage.as_ref().and_then(|lineage| lineage.custody.clone())
+                .map(PublicationRetention::new).map(Arc::new);
             Self {
                 messages: Arc::new(Mutex::new(messages)),
-                lineage: current_publication_lineage(),
+                lineage,
+                owned_emitter: current_publication_emitter(),
+                _retained: retained,
             }
         }
 
@@ -256,7 +568,7 @@ mod native {
                 .unwrap_or_default()
         }
 
-        fn is_active(&self) -> bool {
+        pub(super) fn is_active(&self) -> bool {
             self.messages
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -296,6 +608,7 @@ mod native {
         static PREPARED_FORK_STATE: Cell<*mut ProcessState> = const { Cell::new(std::ptr::null_mut()) };
         static THREAD_PUBLICATION_BUFFER: RefCell<Option<PublicationBuffer>> = const { RefCell::new(None) };
         static THREAD_PUBLICATION_LINEAGE: RefCell<Option<Arc<PublicationLineage>>> = const { RefCell::new(None) };
+        static THREAD_PUBLICATION_EMITTER: RefCell<Option<Weak<PublicationEmitter>>> = const { RefCell::new(None) };
     }
     tokio::task_local! {
         static ASYNC_PUBLICATION_BUFFER: PublicationBuffer;
@@ -320,9 +633,14 @@ mod native {
             let Some(permit) = self.permit.take() else {
                 return;
             };
-            let _ = self
-                .sender
-                .send(DispatcherMessage::CompletePending { permit });
+            let lineage = permit.lineage();
+            if let Err(error) = self.sender.send(DispatcherMessage::CompletePending { permit }) {
+                if let Some(state) = &lineage.custody {
+                    state.unknown_transfer.store(true, Ordering::Release);
+                    state.changed.notify_waiters();
+                }
+                drop(error);
+            }
         }
     }
 
@@ -376,7 +694,7 @@ mod native {
     }
 
     fn current_publication_lineage() -> Option<Arc<PublicationLineage>> {
-        ASYNC_PUBLICATION_BUFFER
+        let current = ASYNC_PUBLICATION_BUFFER
             .try_with(|buffer| buffer.lineage.clone())
             .ok()
             .flatten()
@@ -390,6 +708,22 @@ mod native {
             })
             .or_else(|| TASK_PUBLICATION_LINEAGE.try_with(Arc::clone).ok())
             .or_else(|| THREAD_PUBLICATION_LINEAGE.with(|lineage| lineage.borrow().clone()))
+            .or_else(|| current_publication_emitter().map(|emitter| emitter.lineage.clone()));
+        // A low-level explicit native restore during an active body must not
+        // make the displaced body's opaque copies appear clean either.
+        if let Some(emitter) = THREAD_PUBLICATION_EMITTER.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade)) {
+            if current.as_ref().is_some_and(|lineage| {
+                lineage.custody.as_ref().map_or(true, |state| !Arc::ptr_eq(state, &emitter._retained.0))
+            }) {
+                emitter._retained.0.unknown_transfer.store(true, Ordering::Release);
+                emitter._retained.0.changed.notify_waiters();
+                if let Some(state) = current.as_ref().and_then(|lineage| lineage.custody.as_ref()) {
+                    state.unknown_transfer.store(true, Ordering::Release);
+                    state.changed.notify_waiters();
+                }
+            }
+        }
+        current
     }
 
     fn with_publication_lineage<T>(lineage: Arc<PublicationLineage>, f: impl FnOnce() -> T) -> T {
@@ -426,6 +760,7 @@ mod native {
         match snapshot_scope_stack(scope_stack) {
             Ok(scope_stack) => Some(scope_stack),
             Err(error) => {
+                mark_unaccounted_publication_transfer();
                 log::error!(
                     target: "nemo_relay.runtime",
                     event = "subscriber_scope_snapshot_failed";
@@ -578,6 +913,9 @@ mod native {
         subscribers: &[EventSubscriberFn],
         scope_stack: ScopeStackHandle,
     ) -> bool {
+        if !subscribers.is_empty() || !sanitizers.is_empty() {
+            mark_unaccounted_publication_transfer();
+        }
         if subscribers.is_empty() {
             return true;
         }
@@ -618,6 +956,9 @@ mod native {
         subscribers: &[EventSubscriberFn],
         scope_stack: ScopeStackHandle,
     ) -> Result<SubscriberDelivery> {
+        if !subscribers.is_empty() || !sanitizers.is_empty() {
+            mark_unaccounted_publication_transfer();
+        }
         if subscribers.is_empty() {
             return Ok(SubscriberDelivery::completed());
         }
@@ -666,6 +1007,9 @@ mod native {
         subscribers: &[EventSubscriberFn],
         scope_stack: ScopeStackHandle,
     ) -> bool {
+        if !subscribers.is_empty() || !sanitizers.is_empty() {
+            mark_unaccounted_publication_transfer();
+        }
         if subscribers.is_empty() {
             return true;
         }
@@ -707,6 +1051,9 @@ mod native {
         subscribers: &[EventSubscriberFn],
         scope_stack: ScopeStackHandle,
     ) -> bool {
+        if !subscribers.is_empty() || !sanitizers.is_empty() {
+            mark_unaccounted_publication_transfer();
+        }
         let Some(scope_stack) = immutable_scope_stack(&scope_stack) else {
             return false;
         };
@@ -758,15 +1105,23 @@ mod native {
     /// is dropped. Dropping the handle queues completion behind any terminal
     /// publications sent by that work.
     pub(super) fn register_pending_publication() -> Option<PendingPublication> {
-        let sender = dispatcher_sender().ok()?;
+        let sender = match dispatcher_sender() {
+            Ok(sender) => sender,
+            Err(_) => {
+                mark_unaccounted_publication_transfer();
+                return None;
+            }
+        };
         let lineage = Arc::new(PublicationLineage {
             outstanding: AtomicUsize::new(0),
             pending_terminal: true,
+            custody: current_publication_lineage().and_then(|lineage| lineage.custody.clone()),
         });
         let permit = PublicationPermit::new(Arc::clone(&lineage));
-        sender
-            .send(DispatcherMessage::RegisterPending { lineage })
-            .ok()?;
+        if sender.send(DispatcherMessage::RegisterPending { lineage }).is_err() {
+            mark_unaccounted_publication_transfer();
+            return None;
+        }
         Some(PendingPublication {
             sender,
             permit: Some(permit),
@@ -858,11 +1213,21 @@ mod native {
         ASYNC_PUBLICATION_BUFFER
             .try_with(Clone::clone)
             .ok()
-            .filter(PublicationBuffer::is_active)
+            .filter(|buffer| buffer.is_active() || buffer._retained.is_some())
             .or_else(|| {
                 THREAD_PUBLICATION_BUFFER
                     .with(|buffer| buffer.borrow().clone())
-                    .filter(PublicationBuffer::is_active)
+                    .filter(|buffer| buffer.is_active() || buffer._retained.is_some())
+            })
+            .or_else(|| {
+                let lineage = current_publication_lineage()?;
+                let state = lineage.custody.clone()?;
+                Some(PublicationBuffer {
+                    messages: Arc::new(Mutex::new(None)),
+                    lineage: Some(lineage),
+                    _retained: Some(Arc::new(PublicationRetention::new(state))),
+                    owned_emitter: current_publication_emitter(),
+                })
             })
     }
 
@@ -901,7 +1266,13 @@ mod native {
             let buffer = PublicationBuffer::new(publication.as_ref().map(|_| Vec::new()));
             let output = ASYNC_PUBLICATION_BUFFER.scope(buffer.clone(), future).await;
             if let Some(publication) = publication {
-                let _ = publication.sender.send(buffer.take());
+                if let Err(error) = publication.sender.send(buffer.take()) {
+                    if let Some(state) = buffer.lineage.as_ref().and_then(|lineage| lineage.custody.as_ref()) {
+                        state.unknown_transfer.store(true, Ordering::Release);
+                        state.changed.notify_waiters();
+                    }
+                    drop(error);
+                }
             }
             output
         }
@@ -916,23 +1287,42 @@ mod native {
     }
 
     fn send_dispatch_message(mut message: DispatcherMessage) -> bool {
-        attach_publication_lineage(&mut message, None);
-        match dispatcher_sender() {
-            Ok(sender) if sender.send(message).is_ok() => true,
-            Ok(_) => {
-                log::warn!(
-                    target: "nemo_relay.runtime",
-                    event = "subscriber_event_dropped",
-                    reason = "dispatcher_disconnected";
-                    "Subscriber event was dropped because the dispatcher stopped"
-                );
-                false
+        let lineage = attach_publication_lineage(&mut message, None);
+        let unknown = || {
+            if let Some(state) = &lineage.custody {
+                state.unknown_transfer.store(true, Ordering::Release);
+                state.changed.notify_waiters();
             }
+        };
+        if let DispatcherMessage::Deliver { subscribers, sanitizers, injectors, .. } = &message {
+            if !subscribers.is_empty() || !sanitizers.is_empty() || !injectors.is_empty() {
+                unknown();
+            }
+        }
+        match dispatcher_sender() {
+            Ok(sender) => match sender.send(message) {
+                Ok(()) => true,
+                Err(error) => {
+                    // Record unknown before dropping the undelivered owned
+                    // message/permit. Counter zero must not race success.
+                    unknown();
+                    drop(error);
+                    log::warn!(
+                        target: "nemo_relay.runtime",
+                        event = "subscriber_event_dropped",
+                        reason = "dispatcher_disconnected";
+                        "Subscriber event was dropped because the dispatcher stopped"
+                    );
+                    false
+                }
+            },
             Err(error)
                 if !process_state()
                     .dispatcher_failure_logged
                     .swap(true, Ordering::AcqRel) =>
             {
+                unknown();
+                drop(message);
                 log::error!(
                     target: "nemo_relay.runtime",
                     event = "subscriber_dispatcher_failed";
@@ -940,7 +1330,11 @@ mod native {
                 );
                 false
             }
-            Err(_) => false,
+            Err(_) => {
+                unknown();
+                drop(message);
+                false
+            }
         }
     }
 
@@ -1115,6 +1509,9 @@ mod native {
                     for publication in publications {
                         handle_message(publication, state, Some(&lineage));
                     }
+                } else if let Some(state) = &lineage.custody {
+                    state.unknown_transfer.store(true, Ordering::Release);
+                    state.changed.notify_waiters();
                 }
                 drop(permit);
             }
@@ -1255,6 +1652,9 @@ mod native {
         sanitizers: Vec<Guardrail<EventSanitizeFn>>,
         publication_context: Option<PublicationContext>,
     ) -> (Option<Event>, Vec<DispatcherMessage>) {
+        if !injectors.is_empty() || !sanitizers.is_empty() {
+            mark_unaccounted_publication_transfer();
+        }
         let state = process_state();
         let mut middleware_runtime = EventMiddlewareRuntime::default();
         let propagation_root_uuid = event.propagation_root_uuid();
@@ -1281,6 +1681,7 @@ mod native {
                             event = "event_transform_runtime_unavailable";
                             "Dropping an event because its required asynchronous transform could not run"
                         );
+                        mark_unaccounted_publication_transfer();
                         return (None, Vec::new());
                     }
                 };
@@ -1297,6 +1698,7 @@ mod native {
                             event = "event_transform_panicked";
                             "Event transform panicked; dropping the event"
                         );
+                        mark_unaccounted_publication_transfer();
                         return (None, nested_publications);
                     }
                 }
@@ -1388,6 +1790,8 @@ mod native {
     }
 
     pub(super) fn reset_after_fork_child() {
+        // An inherited producer token cannot retire its parent's graph.
+        let _ = sync_thread_publication_emitter(None);
         PREPARED_FORK_STATE.with(|prepared| {
             let state = prepared.replace(std::ptr::null_mut());
             assert!(
@@ -1423,6 +1827,15 @@ pub use native::PublicationBuffer;
 #[doc(hidden)]
 pub fn capture_nested_publication_buffer() -> Option<PublicationBuffer> {
     native::capture_nested_publication_buffer()
+}
+
+/// Ordinary Python scope-stack synchronization preserves the legacy active
+/// callback buffer only. A weak emitter fallback must not become an implicit
+/// strong thread binding. Explicitly captured foreign bindings use the full
+/// capture API and retain their roots until the binding is restored/dropped.
+#[doc(hidden)]
+pub fn capture_active_nested_publication_buffer() -> Option<PublicationBuffer> {
+    native::capture_nested_publication_buffer().filter(native::PublicationBuffer::is_active)
 }
 
 /// Route synchronous publications on a foreign callback thread into the

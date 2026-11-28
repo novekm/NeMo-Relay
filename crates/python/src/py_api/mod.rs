@@ -19,7 +19,8 @@ use nemo_relay::api::llm::LlmAttributes;
 use nemo_relay::api::registry as core_registry_api;
 use nemo_relay::api::resource_metrics as core_resource_metrics_api;
 use nemo_relay::api::runtime::subscriber_dispatcher::{
-    capture_nested_publication_buffer, sync_thread_publication_buffer, with_publication_context,
+    capture_active_nested_publication_buffer, capture_nested_publication_buffer,
+    sync_thread_publication_buffer, with_publication_context,
     with_task_nested_publication_buffer, with_task_publication_context,
 };
 use nemo_relay::api::runtime::{
@@ -302,6 +303,92 @@ where
 
 fn with_python_publication_context<T>(f: impl FnOnce() -> T) -> T {
     with_publication_context(py_callable::capture_python_publication_context(), f)
+}
+
+// Private native identities for one actual publication graph. The observer
+// owns no emitter/payload; neither type accepts a caller-created identity.
+#[pyclass(name = "_PublicationCustody", frozen)]
+struct PyPublicationCustody {
+    inner: nemo_relay::api::runtime::subscriber_dispatcher::PublicationCustody,
+}
+
+#[pymethods]
+impl PyPublicationCustody {
+    fn seal(&self) {
+        self.inner.seal();
+    }
+
+    fn wait_retired<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let observer = self.inner.clone();
+        safe_future_into_py(py, async move {
+            observer.wait_retired().await.map_err(flow_error_to_py_err)?;
+            Ok(Python::attach(|py| py.None()))
+        })
+    }
+}
+
+#[pyclass(name = "_PublicationEmitter", frozen)]
+struct PyPublicationEmitter {
+    inner: Arc<nemo_relay::api::runtime::subscriber_dispatcher::PublicationEmitter>,
+}
+
+// The object owns the actual Python payload until every reference to this
+// holder drops, including saved references in a source-owned callback/future.
+// There is no Python getter exposing an unaccounted payload copy.
+#[pyclass(name = "_OwnedLlmResponse", frozen)]
+pub(crate) struct PyOwnedLlmResponse {
+    value: Py<PyAny>,
+    observer: nemo_relay::api::runtime::subscriber_dispatcher::PublicationCustody,
+    _retained: nemo_relay::api::runtime::subscriber_dispatcher::PublicationRetention,
+}
+
+impl PyOwnedLlmResponse {
+    pub(crate) fn to_core(
+        &self,
+        py: Python<'_>,
+        observer: &nemo_relay::api::runtime::subscriber_dispatcher::PublicationCustody,
+    ) -> FlowResult<nemo_relay::api::runtime::subscriber_dispatcher::OwnedLlmResponse> {
+        observer.require_same(&self.observer)?;
+        let data = py_to_json(self.value.bind(py))
+            .map_err(|error| FlowError::InvalidArgument(error.to_string()))?;
+        nemo_relay::api::runtime::subscriber_dispatcher::OwnedLlmResponse::new(observer.clone(), data)
+    }
+}
+
+#[pyfunction(name = "_owned_llm_response")]
+fn py_owned_llm_response(observer: PyRef<'_, PyPublicationCustody>, value: Py<PyAny>) -> PyResult<PyOwnedLlmResponse> {
+    let retained = observer.inner.retain_payload().map_err(flow_error_to_py_err)?;
+    Ok(PyOwnedLlmResponse { value, observer: observer.inner.clone(), _retained: retained })
+}
+
+#[pyfunction(name = "_scope_register_owned_llm_execution_intercept")]
+fn py_scope_register_owned_llm_execution_intercept(
+    scope_uuid: &str,
+    name: &str,
+    priority: i32,
+    callable: Py<PyAny>,
+    observer: PyRef<'_, PyPublicationCustody>,
+) -> PyResult<()> {
+    let uuid = parse_uuid(scope_uuid)?;
+    let owned = py_callable::wrap_py_owned_llm_exec_intercept_fn(callable, observer.inner.clone());
+    let wrapped = nemo_relay::api::runtime::subscriber_dispatcher::owned_llm_execution(&observer.inner, owned)
+        .map_err(flow_error_to_py_err)?;
+    core_registry_api::scope_register_llm_execution_intercept(&uuid, name, priority, wrapped)
+        .map_err(flow_error_to_py_err)
+}
+
+#[pyfunction(name = "_create_publication_custody")]
+fn py_create_publication_custody() -> PyResult<(PyPublicationCustody, PyPublicationEmitter)> {
+    let (observer, emitter) = nemo_relay::api::runtime::subscriber_dispatcher::publication_custody()
+        .map_err(flow_error_to_py_err)?;
+    Ok((PyPublicationCustody { inner: observer }, PyPublicationEmitter { inner: emitter }))
+}
+
+#[pyfunction(name = "_sync_thread_publication_emitter")]
+fn py_sync_thread_publication_emitter(emitter: Option<PyRef<'_, PyPublicationEmitter>>) -> PyResult<()> {
+    nemo_relay::api::runtime::subscriber_dispatcher::sync_thread_publication_emitter(
+        emitter.as_ref().map(|emitter| &emitter.inner),
+    ).map_err(flow_error_to_py_err)
 }
 
 /// Poll synchronous middleware on a helper thread and propagate its result or panic.
@@ -602,7 +689,7 @@ pub fn sync_thread_scope_stack(stack: &PyScopeStack) {
         stack
             .publication_buffer
             .clone()
-            .or_else(capture_nested_publication_buffer),
+            .or_else(capture_active_nested_publication_buffer),
     );
 }
 
@@ -1859,6 +1946,49 @@ fn tool_conditional_execution<'py>(
     )
 }
 
+/// Opaque capture of native callbacks, not a serializable authority token.
+#[pyclass(frozen, name = "RequiredToolChecks")]
+struct PyRequiredToolChecks {
+    inner: core_tool_api::RequiredToolChecks,
+}
+
+#[pymethods]
+impl PyRequiredToolChecks {
+    fn require_current(&self) -> PyResult<()> {
+        self.inner.require_current().map_err(flow_error_to_py_err)
+    }
+}
+
+#[pyfunction]
+fn bind_required_tool_checks(required: &Bound<'_, PyAny>) -> PyResult<PyRequiredToolChecks> {
+    let identities: Vec<core_registry_api::RuntimeRegistrationIdentity> =
+        serde_json::from_value(py_to_json(required)?)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    Ok(PyRequiredToolChecks {
+        inner: core_tool_api::bind_required_tool_checks(&identities)
+            .map_err(flow_error_to_py_err)?,
+    })
+}
+
+/// Private additive strict check using captured native callback objects.
+#[pyfunction]
+fn tool_conditional_execution_required<'py>(
+    py: Python<'py>,
+    name: String,
+    args: &Bound<'py, PyAny>,
+    required: PyRef<'py, PyRequiredToolChecks>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let args_json = py_to_json(args)?;
+    let required = required.inner.clone();
+    run_standalone_middleware(
+        py,
+        async move {
+            core_tool_api::tool_conditional_execution_required(&name, &args_json, &required).await
+        },
+        |py, ()| Ok(py.None()),
+    )
+}
+
 /// Run the registered LLM request intercept chain on the given request.
 ///
 /// Returns the transformed request after all intercepts have been applied.
@@ -2377,6 +2507,13 @@ fn scope_deregister_subscriber(scope_uuid: &str, name: &str) -> PyResult<bool> {
 
 /// Register all API functions into the given `PyModule`.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyPublicationCustody>()?;
+    m.add_class::<PyPublicationEmitter>()?;
+    m.add_class::<PyOwnedLlmResponse>()?;
+    m.add_function(wrap_pyfunction!(py_create_publication_custody, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sync_thread_publication_emitter, m)?)?;
+    m.add_function(wrap_pyfunction!(py_owned_llm_response, m)?)?;
+    m.add_function(wrap_pyfunction!(py_scope_register_owned_llm_execution_intercept, m)?)?;
     m.add_function(wrap_pyfunction!(py_shutdown_default_logging, m)?)?;
     m.add_function(wrap_pyfunction!(log, m)?)?;
     m.add_function(wrap_pyfunction!(py_collect_resource_metrics, m)?)?;
@@ -2643,6 +2780,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Standalone middleware chains
     m.add_function(wrap_pyfunction!(tool_request_intercepts, m)?)?;
     m.add_function(wrap_pyfunction!(tool_conditional_execution, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_conditional_execution_required, m)?)?;
+    m.add_class::<PyRequiredToolChecks>()?;
+    m.add_function(wrap_pyfunction!(bind_required_tool_checks, m)?)?;
     m.add_function(wrap_pyfunction!(llm_request_intercepts, m)?)?;
     m.add_function(wrap_pyfunction!(llm_conditional_execution, m)?)?;
 

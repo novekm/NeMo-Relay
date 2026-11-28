@@ -16,6 +16,9 @@ def ensure_scope_stack() -> None:
     present.
     """
     import nemo_relay
+    from nemo_relay._publication import _sync_publication_emitter
+
+    _sync_publication_emitter()
 
     stack = nemo_relay._scope_stack_var.get(None)
     if stack is not None:

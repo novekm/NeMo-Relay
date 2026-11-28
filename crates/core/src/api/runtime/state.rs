@@ -1822,7 +1822,16 @@ impl NemoRelayContextState {
             scope_locals,
             RuntimeRegistrationKind::LlmExecutionIntercept,
         );
-        let mut next = default_fn;
+        let mut next: LlmExecutionNextFn = Arc::new(move |request| {
+            let default_fn = default_fn.clone();
+            Box::pin(async move {
+                // Arbitrary provider callbacks can retain their own response
+                // copies. The accounted H path consumes the call in its typed
+                // intercept and never invokes this fallback.
+                super::subscriber_dispatcher::mark_unaccounted_publication_transfer();
+                default_fn(request).await
+            })
+        });
         let name = name.to_string();
         for (callable, _) in matching.into_iter().rev() {
             let current_next = next.clone();
@@ -1843,6 +1852,7 @@ impl NemoRelayContextState {
                             async move { invocation?.invoke(move || current_next(request)).await },
                         )
                     });
+                    let _publication_transfer = super::subscriber_dispatcher::execution_callback_transfer(&callable);
                     let result = callable(&current_name, request, current_context, raw_next).await;
                     drop(continuation_guard);
                     drop(codec_guard);
@@ -1880,7 +1890,13 @@ impl NemoRelayContextState {
             scope_locals,
             RuntimeRegistrationKind::LlmStreamExecutionIntercept,
         );
-        let mut next = default_fn;
+        let mut next: crate::api::runtime::LlmStreamExecutionNextFn = Arc::new(move |request| {
+            let default_fn = default_fn.clone();
+            Box::pin(async move {
+                super::subscriber_dispatcher::mark_unaccounted_publication_transfer();
+                default_fn(request).await
+            })
+        });
         let name = name.to_string();
         for (callable, _) in matching.into_iter().rev() {
             let current_next = next.clone();
@@ -1904,6 +1920,9 @@ impl NemoRelayContextState {
                             Ok(contextualize_stream(stream, context))
                         })
                     });
+                    // Per-body accounted H custody is buffered-only. Preserve
+                    // streams, but never certify opaque stream aliases clean.
+                    super::subscriber_dispatcher::mark_unaccounted_publication_transfer();
                     let result = callable(&current_name, request, current_context, raw_next).await;
                     result.map(|stream| {
                         guard_execution_stream(stream, continuation_guard, codec_guard)

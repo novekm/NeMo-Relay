@@ -20,6 +20,117 @@ use std::sync::{Arc, Mutex, mpsc};
 use uuid::Uuid;
 
 #[test]
+fn a_legacy_native_callback_buffer_cannot_hide_a_new_owned_emitter() {
+    use super::native::with_async_publication_context;
+    futures::executor::block_on(with_async_publication_context(None, async {
+        let result = super::publication_custody();
+        assert!(result.is_err());
+        assert!(result.err().unwrap().to_string().contains("installed native publication context"));
+    }));
+}
+
+#[test]
+fn cancelling_the_actual_owned_execution_future_keeps_its_graph_unknown() {
+    use super::{owned_llm_execution, publication_custody, sync_thread_publication_emitter};
+    use crate::api::llm::LlmRequest;
+    use crate::api::runtime::{LlmExecutionContext, LlmExecutionNextFn};
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    let (observer, emitter) = publication_custody().unwrap();
+    sync_thread_publication_emitter(Some(&emitter)).unwrap();
+    let callable = owned_llm_execution(&observer, Arc::new(|_, _, _, _| {
+        Box::pin(std::future::pending())
+    })).unwrap();
+    let fallback: LlmExecutionNextFn = Arc::new(|_| Box::pin(async {
+        panic!("owned callback must not invoke the fallback")
+    }));
+    let mut execution = callable("actual-owned", LlmRequest {
+        headers: Default::default(), content: serde_json::json!({}),
+    }, LlmExecutionContext::for_non_streaming(None, None), fallback);
+    let waker = futures::task::noop_waker();
+    assert!(matches!(execution.as_mut().poll(&mut Context::from_waker(&waker)), Poll::Pending));
+    sync_thread_publication_emitter(None).unwrap();
+    observer.seal();
+    drop(emitter);
+    drop(execution); // Drop the actual in-flight wrapper, not a fabricated ACK.
+    let result = futures::executor::block_on(observer.wait_retired());
+    assert!(result.unwrap_err().to_string().contains("unaccounted transfers"));
+}
+
+#[test]
+fn owned_publication_context_and_cancelled_waiter_do_not_retire_live_roots() {
+    use super::{capture_nested_publication_buffer, publication_custody, sync_thread_publication_emitter};
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    let (observer, emitter) = publication_custody().unwrap();
+    sync_thread_publication_emitter(Some(&emitter)).unwrap();
+    let captured = capture_nested_publication_buffer().expect("actual emitter context");
+    sync_thread_publication_emitter(None).unwrap();
+    observer.seal();
+    drop(emitter);
+
+    let waker = futures::task::noop_waker();
+    let mut context = Context::from_waker(&waker);
+    let mut first_waiter = Box::pin(observer.wait_retired());
+    assert!(matches!(first_waiter.as_mut().poll(&mut context), Poll::Pending));
+    drop(first_waiter); // Cancellation owns no emitter and changes no counters.
+    let mut second_waiter = Box::pin(observer.wait_retired());
+    assert!(matches!(second_waiter.as_mut().poll(&mut context), Poll::Pending));
+    drop(captured);
+    assert!(matches!(second_waiter.as_mut().poll(&mut context), Poll::Ready(Ok(()))));
+}
+
+#[test]
+fn owned_publication_retirement_is_not_a_global_flush() {
+    use super::{publication_custody, sync_thread_publication_emitter};
+    let (unrelated, unrelated_emitter) = publication_custody().unwrap();
+    let (observer, emitter) = publication_custody().unwrap();
+    observer.seal();
+    drop(emitter);
+    futures::executor::block_on(observer.wait_retired()).unwrap();
+    // This other graph was never sealed or dropped when the first retired.
+    sync_thread_publication_emitter(None).unwrap();
+    unrelated.seal();
+    drop(unrelated_emitter);
+    futures::executor::block_on(unrelated.wait_retired()).unwrap();
+}
+
+#[test]
+fn actual_queued_transform_retains_its_owned_publication_until_completion() {
+    use super::{publication_custody, sync_thread_publication_emitter};
+    use super::native::dispatch_transformed_event;
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    let _lock = crate::shared_runtime::runtime_owner_test_mutex().lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (observer, emitter) = publication_custody().unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    sync_thread_publication_emitter(Some(&emitter)).unwrap();
+    let event = Event::Mark(MarkEvent::new(BaseEvent::builder().name("owned-transform").build(), None, None));
+    assert!(dispatch_transformed_event(event, Box::new(move |event| Box::pin(async move {
+        started_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        event
+    })), Vec::new(), &[], current_scope_stack()));
+    sync_thread_publication_emitter(None).unwrap();
+    observer.seal();
+    drop(emitter);
+    started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let mut waiter = Box::pin(observer.wait_retired());
+    let waker = futures::task::noop_waker();
+    assert!(matches!(waiter.as_mut().poll(&mut Context::from_waker(&waker)), Poll::Pending));
+    release_tx.send(()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await
+    }).expect("publication must retire after its actual transform returns").unwrap();
+}
+
+#[test]
 fn failed_delivery_receipt_reports_the_closed_completion_channel() {
     let (sender, completion) = tokio::sync::oneshot::channel();
     drop(sender);

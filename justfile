@@ -538,7 +538,11 @@ else:
 PY
 
     local metadata_file=""
-    metadata_file="$(mktemp)"
+    if [[ -n "${TMPDIR:-}" ]]; then
+        metadata_file="$(mktemp "${TMPDIR%/}/nemo-relay-metadata.XXXXXXXX")"
+    else
+        metadata_file="$(mktemp)"
+    fi
     if ! cargo metadata --no-deps --format-version 1 > "$metadata_file"; then
         rm -f "$metadata_file"
         return 1

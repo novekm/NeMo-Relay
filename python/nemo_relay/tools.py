@@ -28,6 +28,9 @@ from datetime import datetime
 from nemo_relay import Json
 from nemo_relay._context import ensure_scope_stack
 from nemo_relay._native import (
+    tool_conditional_execution_required as _native_tool_conditional_execution_required,
+    bind_required_tool_checks as _native_bind_required_tool_checks,
+    RequiredToolChecks,
     ScopeHandle,
     ToolAttributes,
     ToolExecutionResult,
@@ -286,4 +289,39 @@ def conditional_execution(name: str, args: Json) -> Awaitable[None] | None:
     return _native_tool_conditional_execution(name, args)
 
 
-__all__ = ["call", "call_end", "execute", "request_intercepts", "conditional_execution"]
+REQUIRED_TOOL_CHECK_PROFILE = "nemo-relay.private.required-tool-check/1"
+
+
+def bind_required_conditional_execution(required_registrations):
+    """Capture actual native callbacks discovered after trusted plugin activation.
+
+    The opaque binding grants no authority. Host source/config/service and plugin
+    lifetime association remain independent required constructor responsibilities.
+    """
+    from dataclasses import asdict
+    from nemo_relay.runtime_registrations import RuntimeRegistrationIdentity
+
+    if type(required_registrations) is not tuple or not required_registrations or any(
+        type(item) is not RuntimeRegistrationIdentity for item in required_registrations
+    ):
+        raise TypeError("current discovered registration identity tuple is required")
+    ensure_scope_stack()
+    return _native_bind_required_tool_checks([asdict(item) for item in required_registrations])
+
+
+def required_conditional_execution(name: str, args: Json, required: RequiredToolChecks):
+    """Run the existing chain and require the captured callbacks in its same snapshot.
+
+    Missing, changed or suppressed requirements raise. Successful None means every
+    required callback evaluated this name/args and allowed. No tool body or request
+    intercept runs. This is content-check completion, not execution authority.
+    """
+    if type(required) is not RequiredToolChecks:
+        raise TypeError("a genuine native RequiredToolChecks binding is required")
+    ensure_scope_stack()
+    return _native_tool_conditional_execution_required(name, args, required)
+
+
+__all__ = ["call", "call_end", "execute", "request_intercepts", "conditional_execution",
+           "required_conditional_execution", "bind_required_conditional_execution",
+           "RequiredToolChecks", "REQUIRED_TOOL_CHECK_PROFILE"]

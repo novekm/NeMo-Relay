@@ -1,0 +1,74 @@
+---
+title: "Private publication custody"
+description: "Ownership limits of the opt-in Rust and Python publication observer"
+---
+{/* SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 */}
+
+This private source API observes one publication ownership graph. It does not
+authorize a model call, verify admission, release an output budget, or certify
+that every response alias has been disposed. The source change requires its
+affected Rust and Python validation before packaging or runtime qualification.
+
+Rust `publication_custody()` creates a separate observer and emitter. Python
+`nemo_relay._publication.owned_publications()` owns the emitter in a ContextVar
+and yields the native observer. Existing PublicationLineage, PublicationPermit
+and PublicationBuffer objects retain the actual work; this adds no dispatcher
+or global store. Context copies and foreign callback buffers retain their own
+roots. A weak thread fallback does not retain a completed Python context.
+
+Creating an owner refuses an already installed native publication buffer or
+lineage, including a legacy buffer without custody. A restored foreign binding
+must not take ownership of a new body's events or unknown-copy state. Ordinary
+Python synchronization clears only its stale weak emitter fallback. Using a
+newly restored incompatible binding during a body is refused and leaves that
+body unknown, preserving the foreign roots.
+
+Exit the producing context before awaiting `wait_retired(observer)`. Context
+exit seals the producer even on an exception or cancellation. Sealing cannot
+retire an existing emitter, captured context, pending publication or queued
+message. Cancelling an observer wait changes no producer or ownership state.
+The host's existing owner must retain its drain through cancellation.
+
+Publication roots can finish while an opaque subscriber, metadata injector,
+sanitizer or response codec retains an ordinary Event/JSON/annotation copy.
+Those transfers make this observer unknown. Ordinary global/scope execution
+intercepts and provider fallbacks are opaque too: they can retain a response
+after returning, including a plain Python dict received from `next()`. Events,
+callbacks and the existing middleware chain still run.
+After tracked roots retire, waiting raises for unknown transfers; no flush,
+callback completion or caller assertion can clear that condition. Delivery
+failures likewise remain unknown. No accounted external-transfer API is
+implemented for arbitrary plugins here.
+
+The buffered source-owned H handler uses a narrower actual transfer. Its
+registered native callback identity is bound weakly to this exact graph. Its
+Python response is held by `_OwnedLlmResponse`, which retains the actual Python
+object and has no Python copy getter. Conversion produces an OwnedLlmResponse
+with a counted Rust payload. A saved native holder keeps the graph pending;
+another graph or a plain result is refused. Registration names, callback
+completion or returned flags cannot substitute for those objects. This private
+API requires a source-owned implementation that accounts its own copies; it
+does not prove that a provider or external consumer disposed aliases. Additional
+arbitrary middleware remains unknown. Streaming has no accounted H path.
+
+The H integration attaches its local ModelPublicationCustody to the same
+host-minted ModelBodyBinding and original asyncio Task before Relay execution.
+The observer owns no response payload and retains the producer only weakly.
+C must independently associate that ticket with its actual original pool,
+preserve its original ControlOwner and cancellation drain, and require its
+cache/producer and Native-output-ACK gates. Even successful local publication
+retirement alone does not refund the 17 MiB output debt. Unknown external copies
+remain charged.
+
+The official `nvidia.nemo_guardrails` tool-conditional hook and Verify's separate
+LoadedGuardrails input/output consumer retain their own boundaries. A tool
+input hook does not certify model response disposal. Native's OCSF audit producer
+is separate; no Relay OCSF response-subscriber registration is established in
+this source cut. Do not invent a subscriber or require this graph to flush an
+unrelated Native metadata producer. Actual raw copies retained by a Guardrails
+consumer still require that consumer's owned accounting and C's independent
+gates. No integrated Guardrails/OCSF retirement qualification is claimed here.
+
+Callers that do not opt in retain their existing lifecycle and publication
+behavior. No event schema, wire DTO, C ABI, Node.js or Go binding is added.
